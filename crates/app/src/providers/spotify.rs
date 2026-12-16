@@ -123,6 +123,12 @@ pub(crate) mod api {
                 let url = library_url("me/library/contains", uris)?;
                 serde_json::from_value(self.get(url.as_str())?).map_err(|_| Error::InvalidResponse)
             }
+            pub fn set_artist_follow(&mut self, id: &str, follow: bool) -> Result<(), Error> {
+                let mut url = Url::parse("https://api.spotify.com/v1/me/following").unwrap();
+                url.query_pairs_mut().append_pair("type", "artist").append_pair("ids", id);
+                self.request(if follow { "PUT" } else { "DELETE" }, url.as_str(), None)
+                    .map(|_| ())
+            }
             pub fn save_library(&mut self, uris: &[String], save: bool) -> Result<(), Error> {
                 let url = library_url("me/library", uris)?;
                 self.request(if save { "PUT" } else { "DELETE" }, url.as_str(), None)
@@ -1014,11 +1020,17 @@ mod catalog {
             Ok(json!({"items":value["queue"],"next":null}))
         }
         "RustPodcastLibraryJSON" if args.is_empty() => raw(client,"me/shows?limit=50").map(|value|json!({"podcasts":unwrapped(value,"show")["items"]})),
+        "SPSavedEpisodesJSON" => raw(client, "me/episodes?limit=50").map(|value| unwrapped(value, "episode")),
         "DZAlbumLibraryJSON" | "DZPlaylistLibraryJSON" | "RustPodcastLibraryJSON" => {
             let kind=match name {"DZAlbumLibraryJSON"=>"album","DZPlaylistLibraryJSON"=>"playlist",_=>"show"};
             id(args,0,kind)?;
             let save=match args.get(1) {Some(Value::Bool(value))=>*value,Some(Value::Number(value))=>value.as_i64().ok_or("Invalid library action")?!=0,_=>return Err("Missing library add/remove action".into())};
             client.save_library(&[arg(args,0)?.to_owned()],save).map(|_|json!(1)).map_err(|e|e.to_string())
+        }
+        "ArtistLibrary" => {
+            let artist=id(args,0,"artist")?;
+            let follow=args.get(1).and_then(Value::as_bool).ok_or("Missing artist follow action")?;
+            client.set_artist_follow(artist,follow).map(|_|json!(1)).map_err(|e|e.to_string())
         }
         "DZAddFavorite" | "DZRemoveFavorite" => {
             let uri=arg(args,0)?.to_owned();
@@ -3421,7 +3433,8 @@ pub(crate) mod playback {
                         };
                         let index = selected(entry, &items)?;
                         crate::audio::mark_queue_fallback(&mut items);
-                        (items, index, 0, false)
+                        let position = entry.raw[crate::audio::RESUME_POSITION].as_u64().unwrap_or(0);
+                        (items, index, position, false)
                     }
                     Command::PlayQueueIndex(index) => (s.queue.as_ref().clone(), *index, 0, false),
                     Command::QueueMove { from, to, expected } => {
@@ -7700,6 +7713,7 @@ mod web_catalog {
             "DZAlbumLibraryJSON"
                 | "DZPlaylistLibraryJSON"
                 | "RustPodcastLibraryJSON"
+                | "ArtistLibrary"
                 | "DZAddFavorite"
                 | "DZRemoveFavorite"
                 | "DZDeletePlaylist"
@@ -7753,6 +7767,7 @@ mod web_catalog {
                 | "DZAlbumLibraryJSON"
                 | "DZPlaylistLibraryJSON"
                 | "RustPodcastLibraryJSON"
+                | "ArtistLibrary"
                 | "DZAddFavorite"
                 | "DZRemoveFavorite"
                 | "DZDeletePlaylist"
@@ -8039,6 +8054,10 @@ mod web_catalog {
                 };
                 mutate_library(&u, save)
             }
+            "ArtistLibrary" => mutate_library(
+                &uri(args, 0, &["artist"])?,
+                args.get(1).and_then(Value::as_bool).ok_or("Missing artist follow action")?,
+            ),
             "DZAddFavorite" | "DZRemoveFavorite" | "DZDeletePlaylist" => mutate_library(
                 &uri(args, 0, &["track", "episode", "playlist"])?,
                 name == "DZAddFavorite",
@@ -9516,6 +9535,8 @@ pub(crate) mod service {
                 Phase::Pairing,
                 "In Spotify on this network, select DeezNats in the device picker.",
             )
+        } else if !snapshot.is_active {
+            Status::new(Phase::Ready, "Spotify paired. Waiting for playback transfer.")
         } else {
             Status::new(Phase::Ready, "Spotify paired and ready.")
         }
@@ -9658,6 +9679,15 @@ pub(crate) mod service {
             snapshot.logged_in = true;
             snapshot.is_active = false;
             assert_eq!(connection_status(&snapshot).phase, Phase::Ready);
+            assert_eq!(
+                connection_status(&snapshot).message,
+                "Spotify paired. Waiting for playback transfer."
+            );
+            snapshot.is_active = true;
+            assert_eq!(
+                connection_status(&snapshot).message,
+                "Spotify paired and ready."
+            );
             snapshot.connected = false;
             assert_eq!(connection_status(&snapshot).phase, Phase::Connecting);
         }
@@ -11575,22 +11605,25 @@ impl Control {
                         .read_until(b'\n', &mut line)
                     {
                         Ok(0) | Err(_) => break,
-                        Ok(_) if line.len() > MAX_OUTPUT => break,
+                        Ok(_) if line.len() > MAX_OUTPUT => {
+                            if !line.ends_with(b"\n") && input.skip_until(b'\n').is_err() {
+                                break;
+                            }
+                        }
                         Ok(_) => {
                             let text = String::from_utf8_lossy(&line);
                             let trimmed = text.trim();
                             if trimmed.is_empty() || trimmed.starts_with("connected to ") {
                                 continue;
                             }
-                            let result = parse_trace(&line).and_then(|event| {
-                                state
-                                    .lock()
-                                    .map_err(|_| "Soloist state unavailable".to_owned())?
-                                    .apply(&event)
-                            });
-                            if result.is_err() {
+                            let Ok(event) = parse_trace(&line) else {
+                                continue;
+                            };
+                            let Ok(mut state) = state.lock() else {
                                 break;
-                            }
+                            };
+                            // A malformed event must not end a live trace stream.
+                            let _ = state.apply(&event);
                         }
                     }
                 }
@@ -11835,6 +11868,8 @@ impl Control {
                 let snapshot = player.snapshot().unwrap();
                 if snapshot.logged_in && snapshot.volume == 42 {
                     assert_eq!(snapshot.position_ms, 1234);
+                    assert_eq!(snapshot.status, "loading");
+                    assert!(snapshot.is_active);
                     break;
                 }
                 assert!(started.elapsed() < Duration::from_secs(3));
@@ -12050,7 +12085,7 @@ pub(crate) mod state {
                     if status == "playing" && self.speed == 0.0 {
                         self.speed = 1.0;
                         self.anchor = Instant::now();
-                    } else if status == "paused" || status == "idle" {
+                    } else if matches!(status, "paused" | "idle" | "loading" | "buffering") {
                         self.speed = 0.0;
                     }
                     self.snapshot.status = status.into();
@@ -12124,7 +12159,7 @@ pub(crate) mod state {
     fn validate_status(value: &Value) -> Result<(), String> {
         if value
             .as_str()
-            .is_some_and(|s| matches!(s, "idle" | "playing" | "paused" | "buffering"))
+            .is_some_and(|s| matches!(s, "idle" | "playing" | "paused" | "loading" | "buffering"))
         {
             Ok(())
         } else {

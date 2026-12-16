@@ -1337,6 +1337,7 @@ pub enum View {
     ArlHelp,
     TrackInfo,
     CustomColors,
+    YourArtists,
 }
 impl View {
     pub fn title(self) -> &'static str {
@@ -1349,6 +1350,7 @@ impl View {
             Self::Podcasts => "Podcasts",
             Self::Favorites => "Favorites",
             Self::Albums => "Liked albums",
+            Self::YourArtists => "Your artists",
             Self::Playlists => "Library",
             Self::Offline => "Offline",
             Self::Recent => "Recently played",
@@ -1371,13 +1373,14 @@ impl View {
         }
     }
 }
-pub const NAV: [(View, &str); 10] = [
+pub const NAV: [(View, &str); 11] = [
     (View::Home, "\u{e80f}"),
     (View::Explore, "\u{e721}"),
     (View::Flow, "\u{e8d6}"),
     (View::StyleMix, "\u{e8b1}"),
     (View::Favorites, "\u{eb51}"),
     (View::Albums, "\u{e93c}"),
+    (View::YourArtists, "\u{e77b}"),
     (View::Playlists, "\u{e8f1}"),
     (View::Podcasts, "\u{e720}"),
     (View::Offline, "\u{e896}"),
@@ -2005,6 +2008,7 @@ pub struct Scene {
     pub genre_viewport: Option<Rect>,
     pub content_height: i32,
     pub pictures: Vec<(Rect, String)>,
+    pub artist_header_artwork: Option<Rect>,
     pub sliders: Vec<(Rect, &'static str, u32)>,
     pub eq_graph: Option<Rect>,
     pub eq_sliders: Option<Rect>,
@@ -2152,7 +2156,8 @@ pub struct Ui {
     pub last_update_check: u64,
     pub shortcuts: crate::shortcuts::Bindings,
     pub shortcut_capture: Option<usize>,
-    pub shortcut_errors: [String; 7],
+    pub local_shortcuts: crate::shortcuts::LocalBindings,
+    pub shortcut_errors: [String; crate::shortcuts::SLOT_COUNT],
     pub unmuted_volume: u32,
     pub translations: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub view: View,
@@ -2339,6 +2344,7 @@ impl Default for Ui {
             last_update_check: 0,
             shortcuts: [None; 7],
             shortcut_capture: None,
+            local_shortcuts: crate::shortcuts::local_defaults(),
             shortcut_errors: Default::default(),
             unmuted_volume: 70,
             translations: Default::default(),
@@ -2836,6 +2842,13 @@ impl Ui {
         ui.last_update_check = value["LastUpdateCheck"].as_u64().unwrap_or(0);
         ui.shortcuts =
             serde_json::from_value(value["KeyboardShortcuts"].clone()).unwrap_or([None; 7]);
+        ui.local_shortcuts = serde_json::from_value(value["LocalKeyboardShortcuts"].clone())
+            .unwrap_or_else(|_| crate::shortcuts::local_defaults());
+        for binding in ui.local_shortcuts.iter_mut().flatten() {
+            if binding.is_some_and(|binding| !binding.valid_local()) {
+                *binding = None;
+            }
+        }
         for binding in &mut ui.shortcuts {
             if binding.is_some_and(|binding| !binding.valid()) {
                 *binding = None;
@@ -3155,6 +3168,7 @@ impl Ui {
             value["AutoCheckUpdates"] = serde_json::json!(self.auto_updates);
             value["LastUpdateCheck"] = serde_json::json!(self.last_update_check);
             value["KeyboardShortcuts"] = serde_json::json!(self.shortcuts);
+        value["LocalKeyboardShortcuts"] = serde_json::json!(self.local_shortcuts);
             value["AdaptiveColors"] = serde_json::json!(self.adaptive_colors);
 
             let _ = std::fs::create_dir_all(&directory);
@@ -4660,50 +4674,67 @@ fn settings(scene: &mut Scene, ui: &Ui, x: i32, y: i32, w: i32, connected: bool,
             scene.content_height = cy + 40 + ui.scroll;
         }
         _ => {
+            use crate::shortcuts::{ACTIONS, DEFAULTS, GLOBAL_COUNT, LOCAL_ACTIONS};
             let mut cy = top;
-            scene.label(x, cy, w, "KEYBOARD SHORTCUTS", 9);
-            cy += 28;
-            for line in wrap_text(ui.t("Media keys work automatically through Windows media controls. Volume keys use Windows volume."), w, 14) {
-                notice(scene, x, cy, w, &line); cy += 22;
-            }
-            cy += 12;
-            for line in wrap_text(ui.t("Add optional global shortcuts below. Use Ctrl, Alt or Win with a key, or a function key. Esc cancels; Backspace removes a custom shortcut."), w, 14) {
-                notice(scene, x, cy, w, &line); cy += 22;
-            }
-            cy += 20;
-            for (index, action) in crate::shortcuts::ACTIONS.iter().enumerate() {
-                scene.label(x, cy, w, ui.t(action), 3);
+            for (heading, description, actions, local) in [
+                ("In-app shortcuts", "Active while DeezNats is focused. Backspace clears a binding and Esc cancels.", LOCAL_ACTIONS.as_slice(), true),
+                ("Global shortcuts", "Works in the background. Use Ctrl, Alt or Win with a key, or a function key. Windows handles hardware media and volume keys.", ACTIONS.as_slice(), false),
+            ] {
+                scene.label(x, cy, w, ui.t(heading), 3);
                 cy += 30;
-                let binding = if ui.shortcut_capture == Some(index) {
-                    ui.t("Press a shortcut...").to_owned()
-                } else {
-                    ui.shortcuts[index]
-                        .map(|binding| binding.label())
-                        .unwrap_or_else(|| ui.t(crate::shortcuts::DEFAULTS[index]).into())
-                };
-                let reset_w = 90.min(w / 3);
-                scene.button(
-                    Rect::new(x, cy, w - reset_w - 12, 36),
-                    binding,
-                    "",
-                    Action::BindShortcut(index),
-                    ui.shortcut_capture == Some(index),
-                );
-                scene.button(
-                    Rect::new(x + w - reset_w, cy, reset_w, 36),
-                    "Reset",
-                    "",
-                    Action::ResetShortcut(index),
-                    false,
-                );
-                cy += 48;
-                if !ui.shortcut_errors[index].is_empty() {
-                    for line in wrap_text(ui.t(&ui.shortcut_errors[index]), w, 14) {
-                        notice(scene, x, cy, w, &line);
-                        cy += 22;
-                    }
-                    cy += 10;
+                for line in wrap_text(ui.t(description), w, 14) {
+                    notice(scene, x, cy, w, &line);
+                    cy += 21;
                 }
+                cy += 12;
+                for (row, action) in actions.iter().enumerate() {
+                    let start = if local { GLOBAL_COUNT + row * 2 } else { row };
+                    let count = if local { 2 } else { 1 };
+                    let reset_w = 86.min(w / 4);
+                    let label_w = if narrow { 0 } else { w / 3 };
+                    let controls_x = x + 12 + label_w;
+                    let control_w = (w - label_w - reset_w - 36) / count as i32;
+                    let controls_y = cy + match (narrow, local) {
+                        (true, true) => 55,
+                        (true, false) => 36,
+                        (false, true) => 29,
+                        (false, false) => 10,
+                    };
+                    let card_h = controls_y - cy + 46;
+                    scene.panel(x, cy, w, card_h, 8);
+                    scene.label(x + 12, cy + 13, if narrow { w - 24 } else { label_w - 8 }, ui.t(action), 3);
+                    for slot in 0..count {
+                        let index = start + slot;
+                        let slot_x = controls_x + slot as i32 * control_w;
+                        let capturing = ui.shortcut_capture == Some(index);
+                        let binding = if local { ui.local_shortcuts[row][slot] } else { ui.shortcuts[row] };
+                        let label = if capturing {
+                            ui.t("Press a shortcut...").to_owned()
+                        } else {
+                            binding.map(|binding| ui.t(&binding.label()).to_owned())
+                                .unwrap_or_else(|| ui.t(if local { "Unassigned" } else { DEFAULTS[row] }).to_owned())
+                        };
+                        if local {
+                            scene.label(slot_x, controls_y - 21, control_w - 6,
+                                ui.t(if slot == 0 { "Primary" } else { "Secondary" }), 1);
+                        }
+                        scene.button(Rect::new(slot_x, controls_y, control_w - 6, 36),
+                            label, "", Action::BindShortcut(index), capturing);
+                    }
+                    scene.button(Rect::new(x + w - reset_w - 12, controls_y, reset_w, 36),
+                        "Reset", "", Action::ResetShortcut(start), false);
+                    cy += card_h + 8;
+                    for index in start..start + count {
+                        let error = &ui.shortcut_errors[index];
+                        if !error.is_empty() {
+                            for line in wrap_text(ui.t(error), w - 24, 14) {
+                                notice(scene, x + 12, cy, w - 24, &line);
+                                cy += 22;
+                            }
+                        }
+                    }
+                }
+                cy += 18;
             }
             scene.content_height = cy + 40 + ui.scroll;
         }
@@ -4772,6 +4803,18 @@ fn artist_audience(raw: &serde_json::Value, ui: &Ui) -> String {
         }
     }
     parts.join(" \u{00b7} ")
+}
+
+pub(super) fn artist_follow_label(provider: crate::catalog::Provider, following: bool) -> &'static str {
+    use crate::catalog::Provider;
+    match (provider, following) {
+        (Provider::Deezer, false) => "Become a fan",
+        (Provider::Deezer, true) => "Stop being a fan",
+        (Provider::Spotify, false) => "Follow",
+        (Provider::Spotify, true) => "Unfollow",
+        (Provider::YouTube, false) => "Subscribe",
+        (Provider::YouTube, true) => "Unsubscribe",
+    }
 }
 
 fn entity_caption<'a>(
@@ -5908,6 +5951,7 @@ pub fn build(
                             | View::Podcasts
                             | View::Favorites
                             | View::Albums
+                            | View::YourArtists
                             | View::Playlists
                             | View::PlaylistPicker
                             | View::Recent
@@ -6082,11 +6126,19 @@ pub fn build(
                 if is_artist { 15 } else { 14 },
             );
         }
-        s.pictures.push((
-            Rect::new(x + 8, cover_y, cover, cover),
-            entity.artwork.clone(),
-        ));
-        if !is_artist {
+        let cover_rect = Rect::new(x + 8, cover_y, cover, cover);
+        s.pictures.push((cover_rect, entity.artwork.clone()));
+        if is_artist {
+            s.artist_header_artwork = Some(cover_rect);
+            let following = ui.liked_ids.contains(&entity.library_key());
+            s.button(
+                Rect::new(x + cover + 28, cover_y + 104, 180, 34),
+                artist_follow_label(ui.provider, following),
+                "",
+                Action::Favorite,
+                following,
+            );
+        } else {
             let collection = matches!(entity.kind.as_str(), "album" | "playlist");
             let play_label = match entity.kind.as_str() {
                 "album" => "Play album",
@@ -6150,9 +6202,6 @@ pub fn build(
                 false,
             );
             s.buttons.last_mut().unwrap().accessible = "More options".into();
-            // Open, library, share and download already have direct page actions.
-            // The only extra collection-menu target is its artist: expose that
-            // credit directly instead of keeping an otherwise redundant menu.
             if !entity.artist_entries().is_empty() {
                 s.artist_links(
                     Rect::new(x + 180, cover_y + 100, (cw - 180).max(1), 24),
@@ -6185,6 +6234,7 @@ pub fn build(
                     | View::Podcasts
                     | View::Favorites
                     | View::Albums
+                    | View::YourArtists
                     | View::Playlists
                     | View::PlaylistPicker
                     | View::Recent
@@ -8733,7 +8783,7 @@ fn render_skeletons(
     let is_show = entity_kind == Some("podcast") || ui.view == View::Show;
     let is_grid = matches!(
         ui.view,
-        View::Albums | View::Playlists | View::PlaylistPicker
+        View::Albums | View::YourArtists | View::Playlists | View::PlaylistPicker
     );
     let is_track_list = matches!(
         ui.view,
@@ -9441,7 +9491,9 @@ fn live_catalog_contents(
         } else {
             ui.t(&section.title)
         };
-        s.label(x + 8, y, (cw - 274).max(100), section_title, 3);
+        if ui.view != View::YourArtists {
+            s.label(x + 8, y, (cw - 274).max(100), section_title, 3);
+        }
         let mut items: Vec<_> = section
             .entries
             .iter()
@@ -9480,7 +9532,9 @@ fn live_catalog_contents(
                 false,
             );
         }
-        y += 40;
+        if ui.view != View::YourArtists {
+            y += 40;
+        }
         if !section.error.is_empty() {
             s.label(x + 14, y, cw - 14, &section.error, 1);
             y += 60;
@@ -9715,6 +9769,8 @@ fn live_catalog_contents(
                 ui.t("Your saved podcasts, favorites and downloaded episodes appear here.").to_owned()
             } else if ui.view == View::StyleMix {
                 ui.t("No playable tracks found in matching playlists. Try another language or genre.").to_owned()
+            } else if ui.view == View::YourArtists {
+                ui.t("No artists in your library yet.").to_owned()
             } else if ui.view == View::Offline {
                 "Downloaded tracks will appear here.".to_owned()
             } else {
@@ -10638,8 +10694,11 @@ mod tests {
             modifiers: 2,
             key: 0x50,
         });
+        assert_eq!(ui.local_shortcuts, crate::shortcuts::local_defaults());
+        ui.local_shortcuts[1][0] = Some(crate::shortcuts::Binding { modifiers: 0, key: 0x76 });
         ui.save_preferences();
         assert_eq!(Ui::load_preferences().shortcuts, ui.shortcuts);
+        assert_eq!(Ui::load_preferences().local_shortcuts, ui.local_shortcuts);
         ui.shortcut_capture = Some(2);
         for width in [340, 580, 1000] {
             let mut scene = Scene::default();
@@ -10648,10 +10707,16 @@ mod tests {
                 scene
                     .buttons
                     .iter()
-                    .filter(|b| matches!(b.action, Action::BindShortcut(_)))
+                    .filter(|b| matches!(b.action, Action::BindShortcut(index) if index < crate::shortcuts::GLOBAL_COUNT))
                     .count(),
                 crate::shortcuts::ACTIONS.len()
             );
+            assert!(scene.buttons.iter().any(|b|
+                b.text == "F7" && matches!(b.action, Action::BindShortcut(index)
+                    if index == crate::shortcuts::GLOBAL_COUNT + 2)));
+            assert!(scene.buttons.iter().any(|b|
+                b.text == "Right" && matches!(b.action, Action::BindShortcut(index)
+                    if index == crate::shortcuts::GLOBAL_COUNT + 3)));
             assert!(scene.buttons.iter().any(|b| b.text == "Ctrl + P"));
             assert!(scene.buttons.iter().any(|b| b.text == "Media previous"));
             assert!(scene
@@ -11640,6 +11705,38 @@ mod tests {
                 .any(|b| matches!(b.action, Action::More) && b.text == "See more"));
         }
     }
+    #[test]
+    fn your_artists_page_has_localized_navigation_and_opens_artist_cards() {
+        let mut ui = Ui {
+            view: View::YourArtists,
+            page: Some(std::sync::Arc::new(crate::catalog::Page {
+                title: View::YourArtists.title().into(),
+                sections: vec![crate::catalog::Section {
+                    entries: vec![crate::catalog::Entry {
+                        id: "42".into(),
+                        title: "Example Artist".into(),
+                        kind: "artist".into(),
+                        artwork: "example-cover".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        ui.set_language("tr");
+        let scene = build(&ui, (1200, 800), true, false, "", false, 50);
+        assert!(scene.buttons.iter().any(|button| {
+            matches!(button.action, Action::Go(View::YourArtists))
+                && button.text == ui.t("Your artists")
+        }));
+        assert!(scene.buttons.iter().any(|button| {
+            matches!(&button.action, Action::OpenItem(item) if item.kind == "artist" && item.id == "42")
+                && button.artwork == "example-cover"
+        }));
+    }
+
     #[test]
     fn entity_header_has_one_title_and_stays_outside_the_scrolling_rows() {
         let entity = crate::catalog::Entry {

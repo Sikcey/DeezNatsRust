@@ -27,6 +27,28 @@ pub const DEFAULTS: [&str; 7] = [
 ];
 pub type Bindings = [Option<Binding>; 7];
 
+pub const LOCAL_ACTIONS: [&str; 5] = [
+    "Play / pause",
+    "Seek forward 5 seconds",
+    "Seek backward 5 seconds",
+    "Volume up",
+    "Volume down",
+];
+pub const GLOBAL_COUNT: usize = ACTIONS.len();
+pub const SLOT_COUNT: usize = GLOBAL_COUNT + LOCAL_ACTIONS.len() * 2;
+pub type LocalBindings = [[Option<Binding>; 2]; LOCAL_ACTIONS.len()];
+
+pub const fn local_defaults() -> LocalBindings {
+    let keys = [0x20, 0x27, 0x25, 0x26, 0x28];
+    let mut bindings = [[None; 2]; LOCAL_ACTIONS.len()];
+    let mut index = 0;
+    while index < keys.len() {
+        bindings[index][1] = Some(Binding { modifiers: 0, key: keys[index] });
+        index += 1;
+    }
+    bindings
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub modifiers: u32,
@@ -40,6 +62,13 @@ impl Binding {
                 || (0x70..=0x87).contains(&self.key))
             && (0x20..=0xfe).contains(&self.key)
             && !matches!(self.key, 0x5b | 0x5c | 0xa0..=0xa5 | 0xad..=0xb3 | 0xe7)
+    }
+
+    pub fn valid_local(self) -> bool {
+        self.modifiers & !(MOD_ALT | MOD_CONTROL | MOD_SHIFT) == 0
+            && (0x20..=0xfe).contains(&self.key)
+            && !matches!(self.key, 0x5b..=0x5d | 0xa0..=0xa5 | 0xad..=0xb3 | 0xe7)
+            && !(self.modifiers & MOD_ALT != 0 && self.key == 0x73)
     }
 
     pub fn label(self) -> String {

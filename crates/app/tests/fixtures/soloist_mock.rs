@@ -34,7 +34,9 @@ fn main() {
                 }
             }
             println!("123 {{\"type\":\"auth_state\",\"logged_in\":true,\"is_active\":true,\"device_name\":\"Fixture\"}}");
-            println!("124 {{\"type\":\"playback_state\",\"status\":\"paused\",\"item\":null,\"context\":null,\"position\":{{\"position_ms\":1234,\"timestamp_ms\":0,\"speed\":0.0}},\"volume\":42,\"options\":{{\"shuffle\":false,\"repeat\":\"off\"}},\"is_active\":true}}");
+            println!("124 invalid JSON");
+            println!("125 {{\"type\":\"device_changed\",\"is_active\":null}}");
+            println!("126 {{\"type\":\"playback_state\",\"status\":\"loading\",\"item\":null,\"context\":null,\"position\":{{\"position_ms\":1234,\"timestamp_ms\":0,\"speed\":0.0}},\"volume\":42,\"options\":{{\"shuffle\":false,\"repeat\":\"off\"}},\"is_active\":true}}");
             io::stdout().flush().unwrap();
         } else {
             if args.iter().any(|a| a == "volume") {

@@ -757,7 +757,7 @@ mod catalog {
     }
 
     // Constrained mixes stay inside playlists matching both language and genre.
-    async fn style_tracks(
+    pub(super) async fn style_tracks(
         api: &YtMusic,
         selection: crate::style_mix::Selection,
     ) -> anyhow::Result<Vec<Entry>> {
@@ -949,7 +949,7 @@ mod catalog {
                 return;
             }
             Job::Playlist(mut mutation) => {
-                let result = edit(&mut mutation);
+                let result = crate::catalog::execute_playlist(None, Provider::YouTube, &mut mutation);
                 let _ = tx.send(Event::Playlist(
                     generation,
                     Provider::YouTube,
@@ -1238,6 +1238,18 @@ mod catalog {
         match name {
             "DZFavoriteTracksJSON" => Ok(json!({"data":api.liked_songs_resolved().await?.into_iter().filter(playable).map(track).map(|t|json!({"id":t.id,"title":t.title,"kind":t.kind,"provider":"youtube"})).collect::<Vec<_>>()})),
             "DZAddFavorite" | "DZRemoveFavorite" => {api.rate_track(bare(args.first().and_then(Value::as_str).unwrap_or_default()),name=="DZAddFavorite").await?;Ok(json!(true))},
+            "ArtistLibrary" => {
+                let artist = bare(args.first().and_then(Value::as_str).unwrap_or_default());
+                let add = args.get(1).and_then(Value::as_bool)
+                    .ok_or_else(|| anyhow::anyhow!("Missing artist subscription action"))?;
+                anyhow::ensure!(artist.starts_with("UC") && artist.len() == 24
+                    && artist.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+                    "YouTube Music did not return a channel ID");
+                let endpoint = if add { "subscription/subscribe" } else { "subscription/unsubscribe" };
+                let value = api.execute(endpoint, Client::Music, json!({"channelIds":[artist]})).await?;
+                anyhow::ensure!(value.get("error").is_none(), "YouTube Music rejected the subscription change");
+                Ok(json!(true))
+            },
             "DZAlbumLibraryJSON" => {
                 let album=api.album(bare(args.first().and_then(Value::as_str).unwrap_or_default())).await?;
                 let playlist=album.album.playlist_id.ok_or_else(||anyhow::anyhow!("YouTube did not return an album playlist ID"))?;
@@ -1622,6 +1634,41 @@ mod catalog {
             .map_err(|error| error.to_string())
     }
 
+    async fn subscribed_artists(api: &YtMusic) -> anyhow::Result<Vec<Entry>> {
+        let mut payload = json!({"browseId": "FEmusic_library_corpus_artists"});
+        let mut artists = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut continuations = std::collections::HashSet::new();
+        loop {
+            let page = api.execute("browse", Client::Music, payload).await?;
+            artists.extend(
+                parse::find_renderers(&page, "musicResponsiveListItemRenderer")
+                    .into_iter()
+                    .chain(parse::find_renderers(&page, "musicTwoRowItemRenderer"))
+                    .filter_map(artist_item)
+                    .filter(|artist| ids.insert(artist.id.clone())),
+            );
+            let next = ["gridRenderer", "gridContinuation", "musicShelfRenderer", "musicShelfContinuation"]
+                .into_iter()
+                .flat_map(|kind| parse::find_renderers(&page, kind))
+                .find_map(parse::shelf_continuation)
+                .or_else(|| {
+                    parse::find_renderers(&page, "continuationItemRenderer").into_iter().find_map(|item| {
+                        item.pointer("/continuationEndpoint/continuationCommand/token")
+                            .and_then(Value::as_str).map(str::to_owned)
+                    })
+                });
+            let Some(next) = next else { return Ok(artists) };
+            anyhow::ensure!(continuations.insert(next.clone()), "YouTube Music repeated a subscriptions page");
+            payload = json!({"continuation": next});
+        }
+    }
+
+    pub(crate) fn saved_artists() -> Result<Vec<Entry>, String> {
+        let api = super::api()?;
+        super::runtime().block_on(subscribed_artists(&api)).map_err(|error| error.to_string())
+    }
+
     pub(crate) fn saved_library_entries() -> Result<Vec<Entry>, String> {
         let api = super::api()?;
         super::runtime()
@@ -1633,6 +1680,9 @@ mod catalog {
                     .map(playlist)
                     .collect();
                 entries.extend(api.library_albums().await?.into_iter().map(album));
+                if let Ok(artists) = subscribed_artists(&api).await {
+                    entries.extend(artists);
+                }
                 entries.extend(
                     api.liked_songs()
                         .await?
@@ -1651,11 +1701,11 @@ mod catalog {
             .block_on(async {
                 let mut page = load(&api, View::Album, Some(entry.clone()), String::new()).await?;
                 let mut cursors = std::collections::HashSet::new();
-                while !page.next.is_empty() && cursors.insert(page.next.clone()) {
+                while !page.next.is_empty() {
+                    if !cursors.insert(page.next.clone()) {
+                        anyhow::bail!("The service repeated a playlist page");
+                    }
                     more(&api, &mut page).await?;
-                }
-                if page.rows.is_empty() {
-                    anyhow::bail!("This collection has no playable tracks");
                 }
                 Ok(page.rows)
             })
@@ -1730,6 +1780,7 @@ mod catalog {
             Ok(Outcome {
                 id: result,
                 deleted,
+                already_present: false,
             })
         })
         .map_err(|e: anyhow::Error| e.to_string())
@@ -2242,6 +2293,8 @@ mod playback {
             {
                 let tail = snapshot.queue.last().unwrap();
                 let flow = tail.raw["_youtube_flow"].as_str().map(str::to_owned);
+                let style = tail.raw[crate::style_mix::MARKER].as_str()
+                    .and_then(|key| crate::style_mix::Selection::parse(key).ok());
                 let offset = tail.raw["_youtube_flow_offset"].as_u64().unwrap_or(0) as usize;
                 let seed = tail.id.clone();
                 let known = snapshot.queue.iter().map(|t| t.id.clone()).collect();
@@ -2262,6 +2315,11 @@ mod playback {
                                     if let Some(key) = flow {
                                         super::catalog::continue_flow(&api, &key, offset, known)
                                             .await
+                                    } else if let Some(style) = style {
+                                        let rows = tokio::time::timeout(
+                                            Duration::from_secs(20), super::catalog::style_tracks(&api, style),
+                                        ).await??;
+                                        Ok((blend_radio(vec![rows], known), String::new()))
                                     } else {
                                         let mut batches=Vec::new();
                                         let mut failure=None;
@@ -2302,9 +2360,20 @@ mod playback {
                 self.pending = None;
                 let result = result.and_then(|(format, bytes, song)| {
                     let bytes: std::sync::Arc<[u8]> = bytes.into();
-                    self.reopen_output(bytes.clone(), Duration::ZERO)?;
+                    let mut position = snapshot.now.raw.as_object_mut()
+                        .and_then(|raw| raw.remove(crate::audio::RESUME_POSITION))
+                        .and_then(|value| value.as_u64()).unwrap_or(0);
+                    if let Some(duration) = format.duration {
+                        position = position.min(duration.as_millis() as u64);
+                    }
+                    self.reopen_output(bytes.clone(), Duration::from_millis(position))?;
                     self.audio_bytes = Some(bytes);
-                    if let Some(song) = song {
+                    if let Some(mut song) = song {
+                        for key in [crate::style_mix::MARKER, "_youtube_radio", "_youtube_flow", "queue_context_name"] {
+                            if let Some(value) = snapshot.now.raw.get(key) {
+                                song.raw[key] = value.clone();
+                            }
+                        }
                         snapshot.title = song.title.clone();
                         snapshot.now = song;
                     }
@@ -3170,7 +3239,7 @@ mod potoken_webview {
 }
 pub(crate) use catalog::{
     collection_tracks, connect_catalog, connect_station, edit as edit_playlist, invoke,
-    menu_playlists, playlist_privacy, process, saved_library_entries,
+    menu_playlists, playlist_privacy, process, saved_artists, saved_library_entries,
 };
 pub(crate) use playback::Player;
 pub(crate) fn genre_artwork(genre: &str) -> Result<String, String> {

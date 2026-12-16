@@ -2727,7 +2727,7 @@ mod spotify {
                 }
             }
             Job::Playlist(mut mutation) => {
-                let result = crate::playlist::execute_spotify(&mut mutation);
+                let result = super::execute_playlist(None, Provider::Spotify, &mut mutation);
                 let _ = tx.send(Event::Playlist(
                     generation,
                     Provider::Spotify,
@@ -3368,6 +3368,7 @@ pub(crate) mod page_updates {
                             (view, item.kind.as_str()),
                             ("Favorites", "track")
                                 | ("Albums", "album")
+                                | ("YourArtists", "artist")
                                 | ("Playlists" | "PlaylistPicker", "playlist")
                                 | ("Podcasts" | "Playlists", "podcast")
                         )
@@ -3423,6 +3424,7 @@ pub(crate) mod page_updates {
                         (view, item.kind.as_str()),
                         ("Favorites", "track")
                             | ("Albums", "album")
+                            | ("YourArtists", "artist")
                             | ("Playlists" | "PlaylistPicker", "playlist")
                             | ("Podcasts", "podcast")
                     );
@@ -3577,6 +3579,22 @@ pub(crate) mod page_updates {
             Change::Library(removed.clone(), true).apply(&key("Favorites", "", ""), &mut page);
             Change::Library(removed, true).apply(&key("Favorites", "", ""), &mut page);
             assert_eq!(page.rows.len(), 2);
+        }
+
+        #[test]
+        fn your_artists_page_updates_after_follow_and_unfollow() {
+            let artist = item("artist", "42");
+            let mut page = Page { title: "Your artists".into(), ..Default::default() };
+            let key = key("YourArtists", "", "");
+            let follow = Change::Library(artist.clone(), true);
+            assert!(follow.affects(&key, &page));
+            follow.apply(&key, &mut page);
+            follow.apply(&key, &mut page);
+            assert_eq!(page.sections[0].entries.len(), 1);
+            assert_eq!(page.sections[0].entries[0].id, artist.id);
+
+            Change::Library(artist, false).apply(&key, &mut page);
+            assert!(page.sections[0].entries.is_empty());
         }
 
         #[test]
@@ -5886,7 +5904,12 @@ fn saved_library_entries(
         ("DZFavoritesJSON", "track"),
         ("DZFavoriteAlbumsJSON", "album"),
         ("DZPlaylistsJSON", "playlist"),
+        ("SPSavedEpisodesJSON", "episode"),
     ] {
+        if kind == "episode" && provider != Provider::Spotify {
+            continue;
+        }
+
         let mut cursor = None;
         let mut cursors = HashSet::new();
         loop {
@@ -5928,11 +5951,54 @@ fn saved_library_entries(
             }
         }
     }
+    if let Ok(artists) = saved_artist_entries(provider) {
+        saved.extend(artists);
+    }
     if saved.is_empty() && last_error.is_some() {
         Err(last_error.unwrap())
     } else {
         Ok(saved)
     }
+}
+
+fn saved_artist_entries(provider: Provider) -> Result<Vec<Entry>, String> {
+    match provider {
+        Provider::Deezer => crate::deezer_webview::saved_artists().map(|value| entries(&value, "artist")),
+        Provider::YouTube => crate::youtube::saved_artists(),
+        Provider::Spotify => {
+            let mut value = crate::spotify::catalog_invoke("DZHomeModuleJSON", &[json!(4)])?;
+            let mut artists = Vec::new();
+            let mut cursors = HashSet::new();
+            let mut ids = HashSet::new();
+            loop {
+                artists.extend(entries(&value, "artist").into_iter().filter(|artist| {
+                    artist.kind == "artist" && ids.insert(artist.id.clone())
+                }));
+                let next = string(&value, &["next"]);
+                if next.is_empty() {
+                    break;
+                }
+                if !cursors.insert(next.clone()) {
+                    return Err("Spotify repeated a saved artists page".into());
+                }
+                value = crate::spotify::catalog_invoke("SPCatalogNextJSON", &[json!(next)])?;
+            }
+            Ok(artists)
+        }
+    }
+}
+
+fn saved_artists_page(provider: Provider) -> Page {
+    let mut page = Page { title: View::YourArtists.title().into(), ..Default::default() };
+    match saved_artist_entries(provider) {
+        Ok(artists) => page.sections.push(Section {
+            title: page.title.clone(),
+            entries: artists,
+            ..Default::default()
+        }),
+        Err(error) => page.error = error,
+    }
+    page
 }
 
 #[cfg(test)]
@@ -6251,10 +6317,38 @@ fn collect_collection_tracks(
         }
         value = fetch_next(&next)?;
     }
-    if tracks.is_empty() {
-        return Err("This collection has no playable tracks".into());
-    }
     Ok(tracks)
+}
+
+pub(crate) fn execute_playlist(
+    engine: Option<&Engine>,
+    provider: Provider,
+    mutation: &mut crate::playlist::Mutation,
+) -> Result<crate::playlist::Outcome, String> {
+    if let crate::playlist::Mutation::Add(id, track_id) = mutation {
+        let playlist = Entry {
+            id: id.clone(),
+            kind: "playlist".into(),
+            ..Default::default()
+        };
+        if collection_tracks(engine, provider, &playlist)?
+            .iter()
+            .any(|track| track.id == *track_id)
+        {
+            return Ok(crate::playlist::Outcome {
+                id: id.clone(),
+                deleted: false,
+                already_present: true,
+            });
+        }
+    }
+    match provider {
+        Provider::Deezer => {
+            crate::playlist::execute(engine.ok_or("Connect to Deezer first")?, mutation)
+        }
+        Provider::Spotify => crate::playlist::execute_spotify(mutation),
+        Provider::YouTube => crate::youtube::edit_playlist(mutation),
+    }
 }
 
 fn process_collection(
@@ -6265,9 +6359,12 @@ fn process_collection(
     action: CollectionAction,
     tx: &EventSender,
 ) {
-    let tracks = collection_tracks(engine, provider, &item).map(|mut tracks| {
+    let tracks = collection_tracks(engine, provider, &item).and_then(|mut tracks| {
+        if tracks.is_empty() && item.kind != "selection" {
+            return Err("This collection has no playable tracks".into());
+        }
         if !item.title.trim().is_empty() { for track in &mut tracks { track.raw["queue_context_name"] = json!(item.title); } }
-        tracks
+        Ok(tracks)
     });
     if matches!(action, CollectionAction::Favorites) {
         let mut completed = Vec::new();
@@ -6367,7 +6464,7 @@ fn process_collection(
                     true,
                 ));
             })?;
-            return Ok(crate::playlist::Outcome { id, deleted: false });
+            return Ok(crate::playlist::Outcome { id, deleted: false, already_present: false });
         }
         for (index, track) in tracks.iter().enumerate() {
             let removing = matches!(mutation, crate::playlist::Mutation::Remove(..));
@@ -6385,7 +6482,7 @@ fn process_collection(
                 !removing,
             ));
         }
-        Ok(crate::playlist::Outcome { id, deleted: false })
+        Ok(crate::playlist::Outcome { id, deleted: false, already_present: false })
     })();
     let _ = tx.send(Event::Playlist(generation, provider, mutation, result));
 }
@@ -6758,6 +6855,13 @@ impl Worker {
                         let _ = tx.send(Event::LibraryState(provider, result));
                         continue;
                     }
+                    if matches!(job, Job::Route(View::YourArtists, ..)) {
+                        let page = saved_artists_page(provider);
+                        if worker_generation.load(Ordering::Relaxed) == generation {
+                            let _ = tx.send(Event::Page(generation, Arc::new(page)));
+                        }
+                        continue;
+                    }
                     if let Job::Collection(item, action) = job {
                         process_collection(
                             generation,
@@ -6807,7 +6911,7 @@ impl Worker {
                                 (
                                     "Rediscover your favorites",
                                     "DZFavoriteAlbumsJSON",
-                                    -1,
+                                    -1i32,
                                     "album",
                                 ),
                                 ("More albums for you", "DZHomeModuleJSON", 8, "album"),
@@ -6876,11 +6980,7 @@ impl Worker {
                             );
                         }
                         Job::Playlist(mut mutation) => {
-                            let result = if provider == Provider::Spotify {
-                                crate::playlist::execute_spotify(&mut mutation)
-                            } else {
-                                crate::playlist::execute(&engine, &mut mutation)
-                            };
+                            let result = execute_playlist(Some(&engine), provider, &mut mutation);
                             if tx
                                 .send(Event::Playlist(generation, provider, mutation, result))
                                 .is_err()
@@ -6912,6 +7012,8 @@ impl Worker {
                                     })
                             } else if provider == Provider::Spotify {
                                 provider.invoke(&engine, &name, &args)
+                            } else if name == "ArtistLibrary" {
+                                crate::deezer_webview::set_artist_follow(&engine, &args)
                             } else if name == "RustPodcastLibraryJSON" {
                                 podcast_library(&engine, &args)
                             } else if name == "StyleMixGenres" {

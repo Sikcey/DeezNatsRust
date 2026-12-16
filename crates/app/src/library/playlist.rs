@@ -131,6 +131,7 @@ pub enum Mutation {
 pub struct Outcome {
     pub id: String,
     pub deleted: bool,
+    pub already_present: bool,
 }
 fn accepted(value: Value) -> Result<(), String> {
     if value == false || value == 0 || value.is_null() {
@@ -212,6 +213,7 @@ fn execute_with(
             Ok(Outcome {
                 id: id.clone(),
                 deleted: false,
+                already_present: false,
             })
         }
         Mutation::Add(id, track) | Mutation::Remove(id, track) => {
@@ -224,6 +226,7 @@ fn execute_with(
             Ok(Outcome {
                 id: id.clone(),
                 deleted: false,
+                already_present: false,
             })
         }
         Mutation::Delete(id) => {
@@ -231,6 +234,7 @@ fn execute_with(
             Ok(Outcome {
                 id: id.clone(),
                 deleted: true,
+                already_present: false,
             })
         }
     }

@@ -1025,6 +1025,15 @@ mod canvas_input {
             context_menu(hwnd, lp);
             return 0;
         }
+        if matches!(msg, WM_MOUSEMOVE | WM_MOUSEWHEEL) {
+            let parent = GetParent(hwnd);
+            if !pointer_input_active(parent) {
+                return 0;
+            }
+            if msg == WM_MOUSEMOVE {
+                POINTER_WINDOW.set(parent);
+            }
+        }
         // These APIs can synchronously send messages back into this window.
         // Complete them before taking the mutable state reference below.
         if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
@@ -2660,7 +2669,7 @@ mod popup {
     }
 
     unsafe fn items(menu: HMENU, context: bool, nested: bool) -> Vec<Item> {
-        (0..GetMenuItemCount(menu).max(0) as u32)
+        let mut rows: Vec<Item> = (0..GetMenuItemCount(menu).max(0) as u32)
             .map(|index| {
                 let mut info: MENUITEMINFOW = zeroed();
                 info.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -2715,7 +2724,17 @@ mod popup {
                     },
                 }
             })
-            .collect()
+            .collect();
+        let mut previous_separator = true;
+        rows.retain(|row| {
+            let keep = !row.separator || !previous_separator;
+            previous_separator = row.separator;
+            keep
+        });
+        if rows.last().is_some_and(|row| row.separator) {
+            rows.pop();
+        }
+        rows
     }
 
     struct Popup {
@@ -3435,6 +3454,9 @@ mod popup {
             if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&message.message)
                 || (WM_KEYFIRST..=WM_KEYLAST).contains(&message.message)
             {
+                if GetForegroundWindow() != GetAncestor(owner, GA_ROOT) {
+                    break;
+                }
                 // Windows can target wheel input at the window under the pointer,
                 // even while the popup has capture. Keyboard focus stays on the
                 // owner, so route its keyboard messages to the popup as well.
@@ -3507,6 +3529,25 @@ mod popup {
                     "No editable playlists".into(),
                     "No matching playlists".into(),
                 ],
+            }
+        }
+
+        #[test]
+        fn context_popup_collapses_adjacent_separators_and_trims_edges() {
+            unsafe {
+                let menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 1, wide("Open").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 9, wide("Share").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let rows = items(menu, true, false);
+                DestroyMenu(menu);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].id, 1);
+                assert!(rows[1].separator);
+                assert_eq!(rows[2].id, 9);
             }
         }
 
@@ -3611,6 +3652,8 @@ const COLLAPSE_BUTTON: i32 = 900;
 const CAPTION_BUTTON_BASE: i32 = 901;
 const TRAY_CALLBACK: u32 = WM_APP + 9;
 const ART_FADE_MS: u128 = 560;
+const BACKGROUND_SETTLE_MS: u64 = 180;
+const EMPTY_ADAPTIVE_BACKGROUND: &str = "background:";
 const BACKGROUND_FADE_OUT_MS: u64 = 440;
 const BACKGROUND_FADE_IN_MS: u64 = 560;
 const PALETTE_FADE_MS: u128 = 500;
@@ -4068,40 +4111,45 @@ unsafe fn refresh_animation_timers(hwnd: HWND) {
     }
 }
 
+struct PendingBackground {
+    key: String,
+    changed: std::time::Instant,
+    requested: bool,
+    texture: Option<Arc<crate::catalog::Bitmap>>,
+}
+
+impl PendingBackground {
+    fn settled(&self, now: std::time::Instant, adaptive: bool) -> bool {
+        !adaptive
+            || now.saturating_duration_since(self.changed)
+                >= std::time::Duration::from_millis(BACKGROUND_SETTLE_MS)
+    }
+
+    fn accept(&mut self, key: &str, texture: Arc<crate::catalog::Bitmap>) {
+        if self.requested && self.key == key && self.texture.is_none() {
+            self.texture = Some(texture);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 enum BackgroundTransition {
     #[default]
     Complete,
     FadeOut {
         started: std::time::Instant,
-        ready_at: Option<std::time::Instant>,
     },
-    AmbientHold,
     FadeIn {
         started: std::time::Instant,
     },
 }
 
 impl BackgroundTransition {
-    fn texture_ready(&mut self, now: std::time::Instant) {
-        match self {
-            Self::FadeOut { ready_at, .. } => *ready_at = Some(now),
-            Self::AmbientHold => *self = Self::FadeIn { started: now },
-            _ => {}
-        }
-        self.advance(now);
-    }
-
     fn advance(&mut self, now: std::time::Instant) {
-        if let Self::FadeOut { started, ready_at } = *self {
+        if let Self::FadeOut { started } = *self {
             let end = started + std::time::Duration::from_millis(BACKGROUND_FADE_OUT_MS);
             if now >= end {
-                *self = match ready_at {
-                    Some(ready) => Self::FadeIn {
-                        started: end.max(ready),
-                    },
-                    None => Self::AmbientHold,
-                };
+                *self = Self::FadeIn { started: end };
             }
         }
         if let Self::FadeIn { started } = *self {
@@ -4121,7 +4169,6 @@ impl BackgroundTransition {
         };
         match self {
             Self::FadeOut { started, .. } => 0.5 * ease(started, BACKGROUND_FADE_OUT_MS),
-            Self::AmbientHold => 0.5,
             Self::FadeIn { started } => 0.5 + 0.5 * ease(started, BACKGROUND_FADE_IN_MS),
             Self::Complete => 1.0,
         }
@@ -4281,6 +4328,29 @@ thread_local! {static CAPTION_HOVER:std::cell::Cell<(HWND,usize)>=const {std::ce
 thread_local! {
     static MARQUEE: std::cell::RefCell<Option<(String, RECT, std::time::Instant, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
 }
+thread_local! {
+    static POINTER_WINDOW: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+}
+
+unsafe fn pointer_input_active(hwnd: HWND) -> bool {
+    !hwnd.is_null() && GetForegroundWindow() == hwnd && !popup::active()
+}
+
+unsafe fn hover_cursor(hwnd: HWND, to_client: unsafe fn(HWND, &mut POINT)) -> POINT {
+    if pointer_input_active(hwnd) && POINTER_WINDOW.get() == hwnd {
+        let mut point = zeroed();
+        if GetCursorPos(&mut point) != 0 {
+            to_client(hwnd, &mut point);
+            return point;
+        }
+    }
+    POINT { x: i32::MIN / 2, y: i32::MIN / 2 }
+}
+
+unsafe fn caption_cursor(hwnd: HWND, point: &mut POINT) {
+    ScreenToClient(hwnd, point);
+}
+
 fn marquee_offset(elapsed: f64, overflow: f64, speed: f64) -> f64 {
     let travel = overflow / speed;
     let phase = elapsed % (0.7 + travel + 1.2);
@@ -4370,9 +4440,7 @@ unsafe fn draw_automatic_text(
         );
         return;
     }
-    let mut cursor: POINT = zeroed();
-    GetCursorPos(&mut cursor);
-    screen_to_content(hwnd, &mut cursor);
+    let cursor = hover_cursor(hwnd, screen_to_content);
     if PtInRect(&rect, cursor) == 0 {
         draw_text(dc, font, text, rect, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         return;
@@ -4495,7 +4563,7 @@ struct App {
     lyrics_id: String,
     background: Option<Arc<crate::catalog::Bitmap>>,
     background_source: String,
-    background_requested: bool,
+    pending_background: Option<PendingBackground>,
     backdrop_worker: crate::appearance::Worker,
     previous_background: Option<Arc<crate::catalog::Bitmap>>,
     background_transition: BackgroundTransition,
@@ -5115,6 +5183,16 @@ unsafe extern "system" fn canvas_control(
     _: usize,
 ) -> isize {
     let id = GetDlgCtrlID(hwnd);
+    let parent = GetParent(hwnd);
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL)
+        && !pointer_input_active(parent)
+    {
+        return 0;
+    }
+    if msg == WM_MOUSEMOVE {
+        POINTER_WINDOW.set(parent);
+    }
+
     if (id == SEEK || id == VOLUME || (600..604).contains(&id))
         && (msg == WM_LBUTTONDOWN
             || msg == WM_LBUTTONUP
@@ -5331,9 +5409,14 @@ fn slider_value(x: i32, width: i32, margin: i32, maximum: u32) -> u32 {
     ((offset * maximum as u64 + span / 2) / span) as u32
 }
 
-fn library_job(item: &crate::catalog::Entry, add: bool) -> Result<crate::catalog::Job, String> {
+fn library_job(provider: crate::catalog::Provider, item: &crate::catalog::Entry, add: bool) -> Result<crate::catalog::Job, String> {
     use serde_json::json;
     let (name, args) = match item.kind.as_str() {
+        "artist" => ("ArtistLibrary", vec![json!(item.id), json!(add)]),
+        "episode" if provider == crate::catalog::Provider::Spotify => (
+            if add { "DZAddFavorite" } else { "DZRemoveFavorite" },
+            vec![json!(item.id)],
+        ),
         "track" => (
             if add {
                 "DZAddFavorite"
@@ -5363,6 +5446,7 @@ fn library_operation(name: &str) -> bool {
             | "DZAlbumLibraryJSON"
             | "DZPlaylistLibraryJSON"
             | "RustPodcastLibraryJSON"
+            | "ArtistLibrary"
     )
 }
 
@@ -5476,7 +5560,7 @@ unsafe fn toggle_library(app: &mut App, item: crate::catalog::Entry) {
         return;
     }
     let add = !app.ui.liked_ids.contains(&item.library_key());
-    let job = match library_job(&item, add) {
+    let job = match library_job(app.ui.provider, &item, add) {
         Ok(job) => job,
         Err(error) => {
             app.notice = error;
@@ -5638,6 +5722,15 @@ unsafe extern "system" fn opaque_control(
     _: usize,
     _: usize,
 ) -> isize {
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSEWHEEL) {
+        let parent = GetParent(hwnd);
+        if !pointer_input_active(parent) {
+            return 0;
+        }
+        if msg == WM_MOUSEMOVE {
+            POINTER_WINDOW.set(parent);
+        }
+    }
     if msg == WM_PAINT {
         let mut ps = zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -5893,7 +5986,10 @@ unsafe fn content_to_screen(hwnd: HWND, point: &mut POINT) {
     ClientToScreen(hwnd, point);
 }
 unsafe fn caption_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
-    if matches!(msg, WM_NCMOUSEMOVE | WM_NCMOUSELEAVE) {
+    if matches!(msg, WM_NCMOUSEMOVE | WM_NCMOUSELEAVE) && pointer_input_active(hwnd) {
+        if msg == WM_NCMOUSEMOVE {
+            POINTER_WINDOW.set(hwnd);
+        }
         let hovered =
             if msg == WM_NCMOUSEMOVE && matches!(wp as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
                 wp
@@ -6482,16 +6578,9 @@ unsafe fn fit_text_links(hwnd: HWND, scene: &mut Scene, fonts: &[HFONT; 13], sca
     let previous = GetCurrentObject(dc, OBJ_FONT as u32);
     if let Some(title) = &scene.player_title {
         let label = &scene.labels[title.label];
-        SelectObject(dc, fonts[10]);
-        let value = wide(&label.text);
-        let mut extent: SIZE = zeroed();
-        GetTextExtentPoint32W(dc, value.as_ptr(), (value.len() - 1) as i32, &mut extent);
-        let natural = ((extent
-            .cx
-            .max(crate::drawing::lyric_text_width(dc, fonts[10], &label.text))
-            + 4) as f64
-            / scale)
-            .ceil() as i32;
+        // Use the same padded pixel width that controls trimming and scrolling.
+        let natural =
+            (automatic_text_width(dc, fonts[10], &label.text) as f64 / scale).ceil() as i32;
         let (rect, badge) =
             ui::player_title_rects(title.region, natural, title.badge.is_some(), title.centered);
         scene.labels[title.label].rect = rect;
@@ -7604,10 +7693,14 @@ fn button_viewport(app: &App, index: usize, node: &ui::Button, w: i32, h: i32) -
         default
     }
 }
-unsafe fn cursor_screen_point() -> POINT {
+unsafe fn cursor_screen_point(hwnd: HWND) -> POINT {
     let mut point: POINT = zeroed();
-    GetCursorPos(&mut point);
-    point
+    if pointer_input_active(hwnd) && GetCursorPos(&mut point) != 0 {
+        return point;
+    }
+    let mut rect = zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 }
 }
 
 unsafe fn show_action_notice(hwnd: HWND, app: &mut App, mut point: POINT, message: &'static str) {
@@ -7618,7 +7711,7 @@ unsafe fn show_action_notice(hwnd: HWND, app: &mut App, mut point: POINT, messag
 }
 
 unsafe fn show_link_copied(hwnd: HWND, app: &mut App) {
-    show_action_notice(hwnd, app, cursor_screen_point(), "Link copied");
+    show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Link copied");
 }
 
 unsafe fn paint_link_copied(hwnd: HWND, app: &App, dc: HDC) {
@@ -7654,6 +7747,20 @@ unsafe fn status_text(app: &App) {
 }
 unsafe fn command(app: &mut App, mut command: Command) -> bool {
 if let Command::PlayEntry(entry, items) = &mut command {
+    if app.ui.provider == crate::catalog::Provider::Deezer
+        && matches!(app.ui.view, View::Flow | View::FlowTune)
+        && entry.raw["queue_context_name"].is_null()
+        && app.ui.page.as_ref().is_some_and(|page| {
+            !page.entity.as_ref().is_some_and(|source| source.kind == "track")
+                && page.rows.iter().any(|row| row.id == entry.id)
+        })
+    {
+        let flow = serde_json::json!(app.ui.flow_id);
+        entry.raw[crate::audio::DEEZER_FLOW] = flow.clone();
+        for item in items.iter_mut() {
+            item.raw[crate::audio::DEEZER_FLOW] = flow.clone();
+        }
+    }
     if let Some(name) = crate::ui::playback_source_name(&app.ui, entry) {
         entry.raw["queue_context_name"] = serde_json::json!(name);
         for item in items { item.raw["queue_context_name"] = serde_json::json!(name); }
@@ -7751,6 +7858,7 @@ unsafe fn capture_shortcut(hwnd: HWND, app: &mut App, key: u32) {
     let Some(index) = app.ui.shortcut_capture else {
         return;
     };
+    use crate::shortcuts::GLOBAL_COUNT;
     if key == 27 {
         app.ui.shortcut_capture = None;
         restore_shortcuts(app);
@@ -7761,14 +7869,19 @@ unsafe fn capture_shortcut(hwnd: HWND, app: &mut App, key: u32) {
             Some(crate::shortcuts::current_binding(key))
         };
         let duplicate = binding.is_some()
-            && app
-                .ui
-                .shortcuts
-                .iter()
+            && app.ui.shortcuts.iter().chain(app.ui.local_shortcuts.iter().flatten())
                 .enumerate()
                 .any(|(other, value)| other != index && *value == binding);
         let result = if duplicate {
             Err("That shortcut is already assigned to another action.".into())
+        } else if index >= GLOBAL_COUNT {
+            if binding.is_some_and(|binding| !binding.valid_local()) {
+                Err("Choose an in-app key combination that Windows does not reserve.".into())
+            } else {
+                let slot = index - GLOBAL_COUNT;
+                app.ui.local_shortcuts[slot / 2][slot % 2] = binding;
+                Ok(())
+            }
         } else if let Some(shortcuts) = &mut app.shortcuts {
             shortcuts.set(index, binding)
         } else {
@@ -7776,7 +7889,10 @@ unsafe fn capture_shortcut(hwnd: HWND, app: &mut App, key: u32) {
         };
         match result {
             Ok(()) => {
-                app.ui.shortcuts[index] = binding;
+                if index < GLOBAL_COUNT {
+                    app.ui.shortcuts[index] = binding;
+                }
+                app.ui.shortcut_errors[index].clear();
                 app.ui.shortcut_capture = None;
                 restore_shortcuts(app);
                 app.ui.save_preferences();
@@ -7827,6 +7943,41 @@ unsafe fn shortcut_action(hwnd: HWND, app: &mut App, action: usize) {
         _ => {}
     }
 }
+unsafe fn handle_local_shortcut(hwnd: HWND, app: &mut App, message: &MSG) -> bool {
+    if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        || GetForegroundWindow() != hwnd
+        || (message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0)
+        || matches!(GetDlgCtrlID(message.hwnd), SEARCH | SESSION | TRACK | NAME | DESCRIPTION)
+        || popup::active()
+    {
+        return false;
+    }
+    let binding = Some(crate::shortcuts::current_binding(message.wParam as u32));
+    let Some(action) = app.ui.local_shortcuts.iter().position(|keys| keys.contains(&binding)) else {
+        return false;
+    };
+    match action {
+        0 if message.lParam & (1 << 30) == 0 => shortcut_action(hwnd, app, 0),
+        1 | 2 if app.snapshot.duration > 0 => {
+            let current = app.playback_position();
+            let position = if action == 1 {
+                current.saturating_add(5000).min(app.snapshot.duration)
+            } else {
+                current.saturating_sub(5000)
+            };
+            if position != current && command(app, Command::SeekMs(position)) {
+                app.snapshot.position = position;
+                app.playback_clock.sample(position, std::time::Instant::now(), false);
+                app.ui.position = position;
+                rebuild(hwnd, app);
+            }
+        }
+        3 | 4 => shortcut_action(hwnd, app, action + 1),
+        _ => {}
+    }
+    true
+}
+
 unsafe fn read(hwnd: HWND) -> String {
     let length = GetWindowTextLengthW(hwnd).max(0) as usize;
     let mut text = vec![0u16; length + 1];
@@ -7988,7 +8139,7 @@ unsafe fn submit_playlist(app: &mut App, mutation: crate::playlist::Mutation) {
         job: crate::catalog::Job::Playlist(mutation),
     };
     if app.catalog.requests.send(request).is_ok() {
-        app.playlist_notice_point = playlist_notice.map(|message| (cursor_screen_point(), message));
+        app.playlist_notice_point = playlist_notice.map(|message| (cursor_screen_point(app.edits.get(&VOLUME).map_or(null_mut(), |&volume| GetParent(volume))), message));
         app.playlist_generation = Some(app.generation);
         app.ui.playlist_busy = true;
         app.notice = "Updating playlist...".into();
@@ -8029,11 +8180,11 @@ unsafe fn submit_collection(
     };
     if app.catalog.requests.send(request).is_ok() {
         if queue_notice {
-            app.queue_notice_point = Some(cursor_screen_point());
+            app.queue_notice_point = Some(cursor_screen_point(app.edits.get(&VOLUME).map_or(null_mut(), |&volume| GetParent(volume))));
         }
         if !queue {
             app.playlist_notice_point =
-                playlist_notice.map(|message| (cursor_screen_point(), message));
+                playlist_notice.map(|message| (cursor_screen_point(app.edits.get(&VOLUME).map_or(null_mut(), |&volume| GetParent(volume))), message));
             app.playlist_generation = Some(app.generation);
             app.ui.playlist_busy = true;
         }
@@ -8350,6 +8501,7 @@ unsafe fn load_page(app: &mut App) {
             | View::Podcasts
             | View::Favorites
             | View::Albums
+            | View::YourArtists
             | View::Playlists
             | View::PlaylistPicker
             | View::Recent
@@ -8661,7 +8813,7 @@ fn trim_minimized_artwork(app: &mut App) {
     {
         protected.insert(entry.artwork.clone());
     }
-    protected.insert(format!("background:{}", app.ui.now.artwork));
+    protected.insert(adaptive_background_key(&app.ui.now.artwork));
     protected.insert(crate::catalog::cover_artwork_key(&app.ui.now.artwork));
     protected.insert(format!(
         "blur:cover:{}",
@@ -8722,7 +8874,7 @@ fn trim_artwork(app: &mut App, height: i32) {
     {
         keep(&entry.artwork);
     }
-    keep(&format!("background:{}", app.ui.now.artwork));
+    keep(&adaptive_background_key(&app.ui.now.artwork));
     keep(&crate::catalog::cover_artwork_key(&app.ui.now.artwork));
     keep(&format!(
         "blur:cover:{}",
@@ -9501,12 +9653,13 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
     // track that was replaced during this poll must never start its fade-in.
     update_background(hwnd, app);
     while let Ok((key, texture)) = app.backdrop_worker.updates.try_recv() {
-        if key == app.background_source && app.background_requested {
-            app.background = Some(texture);
-            reveal_background_when_ready(hwnd, app);
-            start_animation_timer(hwnd, 2);
-            repaint = true;
+        if let Some(pending) = &mut app.pending_background {
+            pending.accept(&key, texture);
         }
+    }
+    if present_ready_background(app, std::time::Instant::now()) {
+        start_animation_timer(hwnd, 2);
+        repaint = true;
     }
     while let Ok(event) = app.downloads.updates.try_recv() {
         match event {
@@ -9629,7 +9782,7 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                     );
                 }
                 if count > 0 && error.is_none() {
-                    show_action_notice(hwnd, app, cursor_screen_point(), "Added to favorites");
+                    show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Added to favorites");
                 }
                 app.notice = error
                     .map(|error| format!("Saved {count} tracks: {error}"))
@@ -9684,7 +9837,7 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                                         message: "Queued".into(),
                                         ..Default::default()
                                     });
-                                show_action_notice(hwnd, app, cursor_screen_point(), "Download queued");
+                                show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Download queued");
                                 "Download queued".into()
                                 }
                                 Err(error) => error,
@@ -9749,6 +9902,13 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                 }
                 let notice_point = app.playlist_notice_point.take();
                 match result {
+                    Ok(outcome) if outcome.already_present => {
+                        let message = "Track is already in the playlist";
+                        if let Some((point, _)) = notice_point {
+                            show_action_notice(hwnd, app, point, message);
+                        }
+                        app.notice = message.into();
+                    }
                     Ok(outcome) => {
                         if let Some((point, message)) = notice_point {
                             show_action_notice(hwnd, app, point, message);
@@ -9859,6 +10019,13 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                     require_provider_sign_in(app, app.ui.provider);
                 }
                 app.catalog.session.patch_page(&page_key(app), &mut page);
+                if app.ui.view == View::YourArtists && !page.loading && page.error.is_empty() {
+                    app.ui.liked_ids.retain(|key| !key.starts_with("artist:"));
+                    app.ui.liked_ids.extend(
+                        page.sections.iter().flat_map(|section| section.entries.iter())
+                            .map(|artist| artist.library_key()),
+                    );
+                }
                 if app.ui.provider == crate::catalog::Provider::YouTube
                     && app.ui.view == View::Favorites
                     && page.error.is_empty()
@@ -9976,7 +10143,7 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                                             add,
                                         ),
                                     );
-                            show_action_notice(hwnd, app, cursor_screen_point(), if add { "Added to library" } else { "Removed from library" });
+                            show_action_notice(hwnd, app, cursor_screen_point(hwnd), if add { "Added to library" } else { "Removed from library" });
                             app.notice = if item.kind == "podcast"
                                         && provider == crate::catalog::Provider::Deezer
                                     {
@@ -10358,20 +10525,6 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
         }
         if let Ok(bitmap) = result {
             app.image_retry_at.remove(&url);
-            if url.starts_with("background:") {
-                let old: Vec<_> = app
-                    .images
-                    .keys()
-                    .filter(|key| key.starts_with("background:") && **key != url)
-                    .cloned()
-                    .collect();
-                for key in old {
-                    app.images.remove(&key);
-                    app.image_pending.remove(&key);
-                    app.image_times.remove(&key);
-                    app.image_order.retain(|k| k != &key);
-                }
-            }
             // Protect playing, nearby, and visible covers. Pinning the entire
             // queue made the resident byte budget unenforceable on large playlists.
             let mut queue_covers: HashSet<&str> = app
@@ -10384,7 +10537,7 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                 .map(|entry| entry.artwork.as_str())
                 .filter(|url| !url.is_empty())
                 .collect();
-            let background_key = format!("background:{}", app.ui.now.artwork);
+            let background_key = adaptive_background_key(&app.ui.now.artwork);
             let lyrics_blur_key = format!(
                 "blur:cover:{}",
                 crate::catalog::cover_artwork_key(&app.ui.now.artwork)
@@ -10439,7 +10592,6 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
                 .insert(url.clone(), std::time::Instant::now());
             let cover = url == app.ui.now.artwork
                 || url == crate::catalog::cover_artwork_key(&app.ui.now.artwork)
-                || url.starts_with("background:")
                 || url.starts_with("blur:cover:");
             if cover {
                 start_animation_timer(hwnd, 2);
@@ -10453,7 +10605,6 @@ unsafe fn process_data(hwnd: HWND, app: &mut App) {
         }
     }
     if artwork_changed {
-        reveal_background_when_ready(hwnd, app);
         let (_, height) = size(hwnd, app);
         trim_artwork(app, height);
         request_art(app, height);
@@ -10574,33 +10725,43 @@ unsafe fn theme_path(hwnd: HWND, save: bool) -> Option<PathBuf> {
         ))
     })
 }
-// Keep the existing ambient transition until the artwork shown beside the
-// lyrics is available too. Either resolution can satisfy the cover; if both
-// requests fail, do not leave the backdrop waiting indefinitely.
-unsafe fn reveal_background_when_ready(hwnd: HWND, app: &mut App) {
-    if app.background.is_none()
-        || !matches!(
-            app.background_transition,
-            BackgroundTransition::AmbientHold | BackgroundTransition::FadeOut { ready_at: None, .. }
-        )
+fn adaptive_background_key(artwork: &str) -> String {
+    format!(
+        "background:{}",
+        crate::catalog::display_artwork_url(artwork, 768, true)
+    )
+}
+
+fn present_ready_background(app: &mut App, now: std::time::Instant) -> bool {
+    let Some(pending) = &app.pending_background else {
+        return false;
+    };
+    let adaptive = app.ui.background_mode == 1;
+    let mut transition = app.background_transition;
+    transition.advance(now);
+    if app.render_suspended
+        || matches!(transition, BackgroundTransition::FadeIn { .. })
+        || !pending.settled(now, adaptive)
+        || (pending.texture.is_none() && pending.key != EMPTY_ADAPTIVE_BACKGROUND)
     {
-        return;
+        return false;
     }
-    let cover_key = crate::catalog::cover_artwork_key(&app.ui.now.artwork);
-    let wait_for_cover = app.ui.view == View::Lyrics
-        && app.ui.background_mode == 1
-        && !app.ui.now.artwork.is_empty()
-        && !crate::catalog::is_default_cover(&app.ui.now.artwork)
-        && !app.images.contains_key(&app.ui.now.artwork)
-        && !app.images.contains_key(&cover_key)
-        && !(app.image_retry_at.contains_key(&app.ui.now.artwork)
-            && (app.image_retry_at.contains_key(&cover_key)
-                || !app.scene.pictures.iter().any(|(_, key)| key == &cover_key)));
-    if !wait_for_cover {
-        app.background_transition
-            .texture_ready(std::time::Instant::now());
-        start_animation_timer(hwnd, 2);
+
+    let pending = app.pending_background.take().unwrap();
+    app.background_source = pending.key;
+    // The incoming image is still invisible during fade-out. Replace it
+    // without changing the outgoing image or restarting its animation.
+    if matches!(transition, BackgroundTransition::FadeOut { .. }) {
+        app.background = pending.texture;
+        return true;
     }
+    app.previous_background = std::mem::replace(&mut app.background, pending.texture);
+    app.background_transition = if app.previous_background.is_some() {
+        BackgroundTransition::FadeOut { started: now }
+    } else {
+        BackgroundTransition::FadeIn { started: now }
+    };
+    true
 }
 
 unsafe fn update_background(hwnd: HWND, app: &mut App) {
@@ -10623,110 +10784,92 @@ unsafe fn update_background(hwnd: HWND, app: &mut App) {
         app.cover_changed = Some(now);
         start_animation_timer(hwnd, 2);
     }
-    let url = match app.ui.background_mode {
-        1 if !crate::catalog::is_default_cover(&app.ui.now.artwork) => app.ui.now.artwork.clone(),
+    let adaptive = app.ui.background_mode == 1;
+    let source_key = match app.ui.background_mode {
+        1 if !crate::catalog::is_default_cover(&app.ui.now.artwork) => {
+            adaptive_background_key(&app.ui.now.artwork)
+        }
+        1 => EMPTY_ADAPTIVE_BACKGROUND.into(),
         2 => app.custom_background.clone(),
         _ => String::new(),
     };
-    if url.is_empty() {
+    if source_key.is_empty() {
         *app.backdrop_cache.borrow_mut() = Default::default();
         app.background = None;
         app.previous_background = None;
         app.background_source.clear();
-        app.background_requested = false;
+        app.pending_background = None;
         app.background_transition = BackgroundTransition::Complete;
         return;
     }
-    let source_key = if app.ui.background_mode == 1 {
-        format!("background:{url}")
-    } else {
-        url.clone()
-    };
     let effective_blur = if app.ui.ui_blur {
         app.ui.blur.min(100)
     } else {
         0
     };
-    let key = format!("{source_key}:{effective_blur}");
-    if key != app.background_source {
-        // Start fading the old texture immediately, including download/decode time.
-        // Retargeting during fade-out keeps its deadline; retargeting during an
-        // ambient hold must not resurrect an already invisible outgoing cover.
-        app.background_transition.advance(now);
-        let transition = match app.background_transition {
-            BackgroundTransition::FadeOut { started, .. } => BackgroundTransition::FadeOut {
-                started,
-                ready_at: None,
-            },
-            BackgroundTransition::AmbientHold => {
-                app.previous_background = None;
-                BackgroundTransition::AmbientHold
-            }
-            _ => {
-                app.previous_background = app.background.take();
-                BackgroundTransition::FadeOut {
-                    started: now,
-                    ready_at: None,
-                }
-            }
-        };
-        app.background = None;
-        app.background_transition = transition;
-        app.background_source = key.clone();
-        app.background_requested = false;
-        start_animation_timer(hwnd, 2);
+    let key = if adaptive && source_key == EMPTY_ADAPTIVE_BACKGROUND {
+        source_key.clone()
+    } else {
+        format!("{source_key}:{effective_blur}")
+    };
+    if key == app.background_source
+        || (key == EMPTY_ADAPTIVE_BACKGROUND && app.background_source.is_empty())
+    {
+        app.pending_background = None;
+        return;
     }
-    reveal_background_when_ready(hwnd, app);
-    if app.ui.background_mode == 1 {
-        let high_key = source_key.clone();
-        if !app.images.contains_key(&high_key) {
-            if !app.image_pending.contains(&high_key) {
-                let high_url = if url.starts_with("https://cdn-images.dzcdn.net/images/") {
-                    url.replace("/320x320-", "/768x768-")
-                        .replace("/250x250-", "/768x768-")
-                } else {
-                    url.clone()
-                };
-                if app
-                    .artwork
-                    .request(
-                        crate::catalog::ArtRequest {
-                            #[cfg(feature = "diagnostics")]
-                            view_tag: app.ui.view as usize + 1,
-                            engine: app.snapshot.engine.clone(),
-                            url: high_url,
-                            key: high_key.clone(),
-                            background: true,
-                            max_edge: 768,
-                        },
-                        true,
-                    )
-                    .is_ok()
-                {
-                    app.image_pending.insert(high_key);
-                }
-            }
-            return;
-        }
+    if !app
+        .pending_background
+        .as_ref()
+        .is_some_and(|pending| pending.key == key)
+    {
+        app.pending_background = Some(PendingBackground {
+            key: key.clone(),
+            changed: now,
+            requested: false,
+            texture: None,
+        });
     }
-    if app.background_requested {
+    let pending = app.pending_background.as_mut().unwrap();
+    if pending.requested || !pending.settled(now, adaptive) || key == EMPTY_ADAPTIVE_BACKGROUND {
         return;
     }
     if let Some(source) = app.images.get(&source_key) {
-        if app
+        pending.requested = app
             .backdrop_worker
             .requests
             .try_send(crate::appearance::Request {
-                key: key.clone(),
+                key,
                 source: source.clone(),
                 blur: effective_blur,
             })
+            .is_ok();
+    } else if adaptive
+        && !app.image_pending.contains(&source_key)
+        && !app
+            .image_retry_at
+            .get(&source_key)
+            .is_some_and(|&retry| now < retry)
+        && app
+            .artwork
+            .request(
+                crate::catalog::ArtRequest {
+                    #[cfg(feature = "diagnostics")]
+                    view_tag: app.ui.view as usize + 1,
+                    engine: app.snapshot.engine.clone(),
+                    url: source_key["background:".len()..].to_owned(),
+                    key: source_key.clone(),
+                    background: true,
+                    max_edge: 768,
+                },
+                true,
+            )
             .is_ok()
-        {
-            app.background_requested = true;
-        }
+    {
+        app.image_pending.insert(source_key);
     }
 }
+
 fn playlist_sort_key(app: &App) -> Option<String> {
     app.entity
         .as_ref()
@@ -11137,7 +11280,6 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
                 match crate::theme::Theme::read(&path) {
                     Ok(theme) => {
                         theme.apply(&mut app.ui);
-                        app.background_source.clear();
                         DeleteObject(app.brush);
                         app.brush = CreateSolidBrush(app.palette()[1]);
                         material(hwnd, app);
@@ -11795,8 +11937,8 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
         }
         Action::Favorite => {
             let item = app
-                .entity
-                .clone()
+                .ui.page.as_ref().and_then(|page| page.entity.clone())
+                .or_else(|| app.entity.clone())
                 .unwrap_or_else(|| app.snapshot.now.clone());
             if !item.id.is_empty() {
                 toggle_library(app, item);
@@ -11890,7 +12032,7 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
                         message: "Queued".into(),
                         ..Default::default()
                     });
-                show_action_notice(hwnd, app, cursor_screen_point(), "Download queued");
+                show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Download queued");
                 app.notice = "Download queued".into();
                 }
             }
@@ -12184,7 +12326,7 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
             }
         }
         Action::BindShortcut(index) => {
-            if index < app.ui.shortcuts.len() {
+            if index < crate::shortcuts::SLOT_COUNT {
                 app.ui.shortcut_capture = Some(index);
                 app.ui.shortcut_errors[index].clear();
                 if let Some(shortcuts) = &mut app.shortcuts {
@@ -12194,13 +12336,32 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
             }
         }
         Action::ResetShortcut(index) => {
-            if index < app.ui.shortcuts.len() {
+            use crate::shortcuts::{local_defaults, GLOBAL_COUNT, SLOT_COUNT};
+            if app.ui.shortcut_capture.take().is_some() {
+                restore_shortcuts(app);
+            }
+            if index < GLOBAL_COUNT {
                 if let Some(shortcuts) = &mut app.shortcuts {
                     let _ = shortcuts.set(index, None);
                 }
                 app.ui.shortcuts[index] = None;
                 app.ui.shortcut_errors[index].clear();
                 app.ui.save_preferences();
+            } else if index < SLOT_COUNT {
+                let row = (index - GLOBAL_COUNT) / 2;
+                let defaults = local_defaults()[row];
+                if app.ui.local_shortcuts.iter().enumerate().any(|(other, slots)| {
+                    other != row && defaults[1].is_some() && slots.contains(&defaults[1])
+                }) {
+                    app.ui.shortcut_errors[index] =
+                        "That shortcut is already assigned to another action.".into();
+                } else {
+                    app.ui.local_shortcuts[row] = defaults;
+                    let start = GLOBAL_COUNT + row * 2;
+                    app.ui.shortcut_errors[start].clear();
+                    app.ui.shortcut_errors[start + 1].clear();
+                    app.ui.save_preferences();
+                }
             }
         }
         Action::Logout => {
@@ -12280,8 +12441,7 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
                 };
                 AppendMenuW(menu, flags, index + 1, wide(app.ui.t(value)).as_ptr());
             }
-            let mut point = zeroed();
-            GetCursorPos(&mut point);
+            let point = cursor_screen_point(hwnd);
             let selected = themed_popup(
                 hwnd,
                 menu,
@@ -12308,7 +12468,6 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
                     app.ui.background_mode = value as usize;
                     app.ui.solid = value != 0;
                     material(hwnd, app);
-                    app.background_source.clear();
                     update_background(hwnd, app);
                     app.notice.clear();
                 } else {
@@ -13231,9 +13390,7 @@ unsafe fn draw_caption_controls(
         } else {
             native_caption_button_rects(hwnd, width, height)
         };
-        let mut cursor: POINT = zeroed();
-        GetCursorPos(&mut cursor);
-        ScreenToClient(hwnd, &mut cursor);
+        let cursor = hover_cursor(hwnd, caption_cursor);
         for (i, rect) in rects.into_iter().enumerate() {
             let hover =
                 GetForegroundWindow() == hwnd && !popup::active() && PtInRect(&rect, cursor) != 0;
@@ -13378,9 +13535,7 @@ unsafe fn paint_caption(
         app.ui.traffic_lights,
         app.scale,
     );
-    let mut cursor: POINT = zeroed();
-    GetCursorPos(&mut cursor);
-    ScreenToClient(hwnd, &mut cursor);
+    let cursor = hover_cursor(hwnd, caption_cursor);
     let collapse_hover =
         GetForegroundWindow() == hwnd && !popup::active() && PtInRect(&collapse_rect, cursor) != 0;
     if collapse_hover {
@@ -13904,17 +14059,8 @@ unsafe fn render_region(
             );
         }
         let (w, h) = size(hwnd, app);
-        let mut cursor: POINT = zeroed();
-        GetCursorPos(&mut cursor);
-        screen_to_content(hwnd, &mut cursor);
+        let cursor = hover_cursor(hwnd, screen_to_content);
         let argb = crate::drawing::argb;
-        // Paint-time hit tests must respect the popup's modal input boundary.
-        if GetForegroundWindow() != hwnd || popup::active() {
-            cursor = POINT {
-                x: i32::MIN / 2,
-                y: i32::MIN / 2,
-            };
-        }
         let accent = app.accent();
 
         if app.ui.view == View::Lyrics && app.ui.lyrics_visualizer {
@@ -14866,7 +15012,14 @@ return None;
                 RestoreDC(memory, saved);
                 continue;
             }
-            let font = if app.ui.view == View::Lyrics && !app.scene.queue_labels.contains(&index) {
+            let is_player_title = app
+                .scene
+                .player_title
+                .as_ref()
+                .is_some_and(|title| title.label == index);
+            let font = if is_player_title {
+                app.fonts[10]
+            } else if app.ui.view == View::Lyrics && !app.scene.queue_labels.contains(&index) {
                 if let Some((_, _, f_act, f_inact, f_plain)) = app.lyrics_fonts {
                     match label.kind {
                         48 => app.fonts[12],
@@ -16589,9 +16742,7 @@ unsafe fn draw_button(hwnd: HWND, app: &App, draw: &DRAWITEMSTRUCT) {
                 return;
             }
 
-            let mut cursor: POINT = zeroed();
-            GetCursorPos(&mut cursor);
-            screen_to_content(hwnd, &mut cursor);
+            let cursor = hover_cursor(hwnd, screen_to_content);
             let group_hovered = PtInRect(&group_rect, cursor) != 0;
             let now = std::time::Instant::now();
             let key = format!(
@@ -17105,19 +17256,9 @@ unsafe fn artist_popup_menu(app: &App, item: &crate::catalog::Entry) -> HMENU {
     let liked = app.ui.liked_ids.contains(&item.library_key());
     AppendMenuW(
         menu,
-        MF_STRING
-            | if library_job(&item, !liked).is_ok() {
-                0
-            } else {
-                MF_GRAYED
-            },
+        MF_STRING,
         7,
-        wide(app.ui.t(if liked {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        }))
-        .as_ptr(),
+        wide(app.ui.t(ui::artist_follow_label(app.ui.provider, liked))).as_ptr(),
     );
     if share_link(&item).is_some() {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -17214,6 +17355,14 @@ unsafe fn context_item_at(app: &App, pt: POINT, w: i32, h: i32) -> Option<crate:
     }
     for (index, button) in app.scene.buttons.iter().enumerate().rev() {
         let item = match &button.action {
+            Action::CollectionMenu => {
+                if scene_button_enabled(app, index)
+                    && PtInRect(&app.rect(button.rect), pt) != 0
+                {
+                    return app.ui.page.as_ref().and_then(|page| page.entity.clone());
+                }
+                continue;
+            }
             Action::OpenItem(item) => item.clone(),
             Action::QueueJump(index) => match app.ui.queue.get(*index) {
                 Some(item) => item.clone(),
@@ -17239,6 +17388,11 @@ unsafe fn context_item_at(app: &App, pt: POINT, w: i32, h: i32) -> Option<crate:
         if PtInRect(&rect, pt) != 0 {
             return Some(item);
         }
+    }
+    if app.scene.auth_modal.is_none()
+        && app.scene.artist_header_artwork.is_some_and(|rect| PtInRect(&app.rect(rect), pt) != 0)
+    {
+        return app.ui.page.as_ref().and_then(|page| page.entity.clone());
     }
     None
 }
@@ -17276,13 +17430,10 @@ unsafe fn show_context_menu(hwnd: HWND, app: &mut App, pt: POINT, quick: bool) {
         } else {
             item.clone()
         };
-        // Use only confirmed cached membership: never fetch every playlist just
-        // to open a menu. A batch destination is redundant only if all tracks
-        // are already present; partially populated destinations remain usable.
+        // Skip externally confirmed duplicates for batch additions. Single-track
+        // targets stay selectable so the add action can show its duplicate notice.
         let track_ids: Vec<&str> = if batch {
             selected.iter().map(|entry| entry.id.as_str()).collect()
-        } else if item.kind == "track" {
-            vec![item.id.as_str()]
         } else {
             Vec::new()
         };
@@ -17322,7 +17473,9 @@ unsafe fn show_context_menu(hwnd: HWND, app: &mut App, pt: POINT, quick: bool) {
             } else {
                 AppendMenuW(menu, MF_STRING, 1, wide(app.ui.t("Open")).as_ptr());
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if collection || (item.kind == "track" && !batch) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
             if item.kind == "track" && !batch {
                 AppendMenuW(
                     menu,
@@ -17348,15 +17501,12 @@ unsafe fn show_context_menu(hwnd: HWND, app: &mut App, pt: POINT, quick: bool) {
             }
         }
         let liked = app.ui.liked_ids.contains(&item.library_key());
-        if !crate::playlist::can_edit(&item, &app.ui.account) {
+        if !crate::playlist::can_edit(&item, &app.ui.account)
+            && (item.kind == "mix" || library_job(app.ui.provider, &item, !liked).is_ok())
+        {
             AppendMenuW(
                 menu,
-                MF_STRING
-                    | if item.kind == "mix" || library_job(&item, !liked).is_ok() {
-                        0
-                    } else {
-                        MF_GRAYED
-                    },
+                MF_STRING,
                 7,
                 wide(app.ui.t(if batch {
                     "Add to favorites"
@@ -17509,7 +17659,7 @@ unsafe fn show_context_menu(hwnd: HWND, app: &mut App, pt: POINT, quick: bool) {
             }
             3 => {
                 if command(app, Command::QueueAddLast(Box::new(item.clone()))) {
-                    show_action_notice(hwnd, app, cursor_screen_point(), "Added to queue");
+                    show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Added to queue");
                     app.notice = "Updating queue...".into();
                 }
                 rebuild(hwnd, app);
@@ -17578,7 +17728,7 @@ unsafe fn show_context_menu(hwnd: HWND, app: &mut App, pt: POINT, quick: bool) {
                             message: "Queued".into(),
                             ..Default::default()
                         });
-                show_action_notice(hwnd, app, cursor_screen_point(), "Download queued");
+                show_action_notice(hwnd, app, cursor_screen_point(hwnd), "Download queued");
                 app.notice = "Download queued".into();
                     }
                 } else {
@@ -17677,6 +17827,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let app = &mut *pointer;
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+        && !pointer_input_active(hwnd)
+    {
+        return 0;
+    }
+    if msg == WM_MOUSEMOVE {
+        POINTER_WINDOW.set(hwnd);
+    }
     if matches!(
         msg,
         WM_LBUTTONDOWN
@@ -17690,6 +17848,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         gpu::invalidate_layers();
     }
     match msg {
+        WM_MOUSEACTIVATE
+            if lp as u16 as u32 == HTCLIENT
+                && matches!((lp as u32) >> 16, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) =>
+        {
+            // Let Windows activate the window without delivering the press to the canvas.
+            MA_ACTIVATEANDEAT as isize
+        }
         gpu::UPLOAD_WAKE => {
             start_animation_timer(hwnd, 9);
             return 0;
@@ -17877,11 +18042,35 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         WM_ACTIVATE | WM_NCACTIVATE => {
             if msg == WM_ACTIVATE {
                 let inactive = wp & 0xffff == WA_INACTIVE as usize;
-            if inactive {
-                app.canvas_hover = None;
-                app.set_lyrics_cover_hover(false);
-                InvalidateRect(hwnd, null(), 0);
-            }
+                if inactive {
+                    POINTER_WINDOW.set(null_mut());
+                    HOVERED_CONTROL.set(null_mut());
+                    CAPTION_HOVER.set((null_mut(), 0));
+                    MARQUEE.with(|state| state.borrow_mut().take());
+                    AUTO_MARQUEES.with(|states| states.borrow_mut().clear());
+                    app.canvas_hover = None;
+                    app.canvas_focus = None;
+                    app.canvas_pressed = None;
+                    app.queue_drag = None;
+                    app.queue_scroll_drag = false;
+                    app.middle_scroll = None;
+                    app.eq_drag = None;
+                    app.scrolling = false;
+                    app.scroll_grab_offset = 0;
+                    app.ui.lyrics_cover_hovered = false;
+                    app.lyrics_hover_from = 0.0;
+                    app.lyrics_hover_to = 0.0;
+                    app.link_copied_at = None;
+                    app.playlist_notice_point = None;
+                    app.queue_notice_point = None;
+                    let captured = GetCapture();
+                    if captured == hwnd || (!captured.is_null() && IsChild(hwnd, captured) != 0) {
+                        ReleaseCapture();
+                    }
+                    stop_animation_timer(hwnd, 4);
+                    gpu::invalidate_layers();
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 app.render_suspended = IsIconic(hwnd) != 0;
                 let interval = if inactive {
                     match app.ui.value("Background FPS") {
@@ -17965,9 +18154,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, 1, wide(app.ui.t("Open DeezNats")).as_ptr());
                 AppendMenuW(menu, MF_STRING, 2, wide(app.ui.t("Quit")).as_ptr());
-                let mut point: POINT = zeroed();
-                GetCursorPos(&mut point);
                 SetForegroundWindow(hwnd);
+                let point = cursor_screen_point(hwnd);
                 let selected = themed_popup(
                     hwnd,
                     menu,
@@ -18606,8 +18794,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                         y: (rect.top + rect.bottom) / 2,
                     }
                 } else {
-                    let mut cursor = zeroed();
-                    GetCursorPos(&mut cursor);
+                    let mut cursor = cursor_screen_point(hwnd);
                     screen_to_content(hwnd, &mut cursor);
                     cursor
                 }
@@ -18716,7 +18903,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_TIMER if wp == 5 => {
-            if app.queue_drag.as_ref().is_some_and(|d| d.2) {
+            if pointer_input_active(hwnd) && app.queue_drag.as_ref().is_some_and(|d| d.2) {
                 if let Some(area) = app.scene.queue_viewport {
                     let mut pt: POINT = zeroed();
                     GetCursorPos(&mut pt);
@@ -18760,9 +18947,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_TIMER if wp == 4 => {
-            let mut cursor: POINT = zeroed();
-            GetCursorPos(&mut cursor);
-            screen_to_content(hwnd, &mut cursor);
+            let cursor = hover_cursor(hwnd, screen_to_content);
             let mut marquee_rects = Vec::new();
             let active = MARQUEE.with(|state| {
                 let mut state = state.borrow_mut();
@@ -18863,7 +19048,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 }
             }
             if let Some((queue, origin, dragged, tick)) = app.middle_scroll.take() {
-                if (queue && (app.ui.queue_sidebar_open || app.ui.friends_sidebar_open)) || (!queue && app.ui.view == View::Lyrics) {
+                if pointer_input_active(hwnd) && ((queue && (app.ui.queue_sidebar_open || app.ui.friends_sidebar_open)) || (!queue && app.ui.view == View::Lyrics)) {
                     let mut cursor: POINT = zeroed();
                     GetCursorPos(&mut cursor);
                     screen_to_content(hwnd, &mut cursor);
@@ -18977,8 +19162,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 // from this tick. Synchronous painting here rendered a second
                 // frame when the remainder of the handler invalidated again.
             }
-            app.background_transition.advance(now);
             let background_fading = app.background_transition.animating();
+            app.background_transition.advance(now);
             if app.previous_background.is_some() && app.background_transition.progress(now) >= 0.5 {
                 app.previous_background = None;
                 dirty = true;
@@ -19580,7 +19765,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 .canvas_focus
                 .filter(|&index| canvas_track_button(app, index))
             {
-                if wp == 13 || wp == 32 {
+                if wp == 13 {
                     activate_scene_button(hwnd, app, current);
                     return 0;
                 }
@@ -19686,8 +19871,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 rebuild(hwnd, app);
             } else if wp == 27 {
                 activate(hwnd, app, Action::Back);
-            } else if wp == 32 {
-                command(app, Command::Toggle);
             }
             0
         }
@@ -19719,7 +19902,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 DeleteObject(f_plain);
             }
             app.ui.save_preferences();
-            command(app, Command::Quit);
+            app.worker.shutdown();
             PostQuitMessage(0);
             0
         }
@@ -19953,7 +20136,7 @@ pub fn run() -> Result<(), String> {
             lyrics_id: String::new(),
             background: None,
             background_source: String::new(),
-            background_requested: false,
+            pending_background: None,
             backdrop_worker: crate::appearance::Worker::start(),
             previous_background: None,
             background_transition: BackgroundTransition::Complete,
@@ -20059,6 +20242,9 @@ pub fn run() -> Result<(), String> {
                 if message.lParam & (1 << 30) == 0 {
                     capture_shortcut(hwnd, &mut app, message.wParam as u32);
                 }
+                continue;
+            }
+            if handle_local_shortcut(hwnd, &mut app, &message) {
                 continue;
             }
             if message.message == WM_KEYDOWN && message.wParam == 13 {
@@ -20277,7 +20463,7 @@ mod behavior_tests {
             queue_notice_point: None,
             background: None,
             background_source: String::new(),
-            background_requested: false,
+            pending_background: None,
             backdrop_worker: crate::appearance::Worker::start(),
             previous_background: None,
             background_transition: BackgroundTransition::Complete,
@@ -20316,6 +20502,56 @@ mod behavior_tests {
             lyrics_hover_start: std::time::Instant::now(),
             lyrics_hover_from: 0.0,
             lyrics_hover_to: 0.0,
+        }
+    }
+
+    #[test]
+    fn inactive_window_clears_canvas_selection_and_ignores_pointer_updates() {
+        unsafe {
+            let mut app = test_app();
+            let hwnd = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0, 0, 300, 300,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!hwnd.is_null());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut app as *mut App as isize);
+            app.canvas_hover = Some(0);
+            app.canvas_focus = Some(0);
+            app.canvas_pressed = Some((0, "track".into()));
+            app.set_lyrics_cover_hover(true);
+            POINTER_WINDOW.set(hwnd);
+
+            procedure(hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            assert_eq!(app.canvas_hover, None);
+            assert_eq!(app.canvas_focus, None);
+            assert!(app.canvas_pressed.is_none());
+            assert!(!app.ui.lyrics_cover_hovered);
+            assert_eq!(app.lyrics_hover_progress(), 0.0);
+
+            let activation_click = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
+            assert_eq!(
+                procedure(hwnd, WM_MOUSEACTIVATE, hwnd as usize, activation_click),
+                MA_ACTIVATEANDEAT as isize,
+            );
+            // The release can still arrive after Windows discards the press.
+            procedure(hwnd, WM_LBUTTONUP, 0, 0);
+            assert!(app.canvas_pressed.is_none());
+            assert!(app.canvas_focus.is_none());
+
+            procedure(hwnd, WM_MOUSEMOVE, 0, 0);
+            assert_eq!(POINTER_WINDOW.get(), null_mut());
+            assert_eq!(app.canvas_hover, None);
+            assert!(!handle_local_shortcut(hwnd, &mut app, &MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: 32,
+                ..zeroed()
+            }));
+            DestroyWindow(hwnd);
         }
     }
 
@@ -20427,6 +20663,48 @@ mod behavior_tests {
             DeleteObject(app.brush);
         }
     }
+    #[test]
+    fn collection_menu_targets_the_header_entity_above_the_track_viewport() {
+        unsafe {
+            let mut app = test_app();
+            for (view, kind) in [
+                (View::Album, "album"),
+                (View::Album, "playlist"),
+                (View::Show, "podcast"),
+            ] {
+                app.ui.view = view;
+                app.ui.page = Some(Arc::new(crate::catalog::Page {
+                    entity: Some(crate::catalog::Entry {
+                        id: format!("header-{kind}"),
+                        kind: kind.into(),
+                        title: "Collection".into(),
+                        ..Default::default()
+                    }),
+                    rows: vec![crate::catalog::Entry {
+                        id: "row".into(),
+                        kind: "track".into(),
+                        title: "Track".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }));
+                app.scene = ui::build(&app.ui, (1200, 800), true, false, "", false, 50);
+                let button = app.scene.buttons.iter()
+                    .find(|button| matches!(button.action, Action::CollectionMenu))
+                    .unwrap();
+                let anchor = app.rect(button.rect);
+                assert!(button.rect.y < app.scene.content_top);
+                let point = POINT { x: (anchor.left + anchor.right) / 2, y: anchor.top };
+                let target = context_item_at(&app, point, 1200, 800).unwrap();
+                assert_eq!(target.id, format!("header-{kind}"));
+            }
+            for font in app.fonts {
+                DeleteObject(font);
+            }
+            DeleteObject(app.brush);
+        }
+    }
+
     #[test]
     fn context_menu_targets_only_media_and_visible_queue_rows() {
         unsafe {
@@ -21628,41 +21906,88 @@ mod behavior_tests {
     }
 
     #[test]
-    fn backdrop_waits_at_ambient_until_texture_delivery_then_fades_in() {
+    fn adaptive_background_waits_for_latest_cover_and_ignores_duplicate_results() {
         use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut transition = super::BackgroundTransition::FadeOut {
-            started: start,
-            ready_at: None,
-        };
-        assert_eq!(transition.progress(start), 0.0);
-        assert!((transition.progress(at(BACKGROUND_FADE_OUT_MS / 2)) - 0.25).abs() < 0.001);
-        transition.advance(at(BACKGROUND_FADE_OUT_MS));
-        assert!(matches!(
-            transition,
-            super::BackgroundTransition::AmbientHold
-        ));
-        assert!(!transition.animating());
-        assert_eq!(transition.progress(at(5000)), 0.5);
-        transition.texture_ready(at(5000));
-        assert_eq!(transition.progress(at(5000)), 0.5);
-        assert!((transition.progress(at(5000 + BACKGROUND_FADE_IN_MS / 2)) - 0.75).abs() < 0.001);
-        transition.advance(at(5000 + BACKGROUND_FADE_IN_MS));
-        assert!(matches!(transition, super::BackgroundTransition::Complete));
-        assert_eq!(transition.progress(at(5000 + BACKGROUND_FADE_IN_MS)), 1.0);
+
+        unsafe {
+            let mut app = test_app();
+            app.ui.background_mode = 1;
+            let bitmap = |pixel| Arc::new(crate::catalog::Bitmap::new(1, 1, vec![pixel]));
+            let first = bitmap(0xff204060);
+            let latest = bitmap(0xff406080);
+            let stale = bitmap(0xff6080a0);
+            let start = Instant::now();
+            let settled = start + Duration::from_millis(BACKGROUND_SETTLE_MS);
+            let first_url = "https://cdn-images.dzcdn.net/images/cover/a/320x320-test.jpg";
+            let first_key = adaptive_background_key(first_url);
+            let blur = if app.ui.ui_blur { app.ui.blur.min(100) } else { 0 };
+
+            app.background_source = format!("{first_key}:{blur}");
+            app.background = Some(first.clone());
+            app.ui.now.artwork = "intermediate".into();
+            update_background(null_mut(), &mut app);
+            let intermediate_key = app.pending_background.as_ref().unwrap().key.clone();
+
+            // A different size of the displayed cover cancels the intermediate request.
+            app.ui.now.artwork = first_url.replace("320x320", "250x250");
+            update_background(null_mut(), &mut app);
+            assert!(app.pending_background.is_none());
+
+            app.ui.now.artwork = "latest".into();
+            update_background(null_mut(), &mut app);
+            let pending = app.pending_background.as_mut().unwrap();
+            pending.changed = start;
+            pending.requested = true;
+            let latest_key = pending.key.clone();
+            pending.accept(&intermediate_key, stale.clone());
+            assert!(!present_ready_background(&mut app, settled));
+            assert!(Arc::ptr_eq(app.background.as_ref().unwrap(), &first));
+
+            let pending = app.pending_background.as_mut().unwrap();
+            pending.accept(&latest_key, latest.clone());
+            pending.accept(&latest_key, stale);
+            assert!(!present_ready_background(&mut app, start));
+            assert!(present_ready_background(&mut app, settled));
+            assert!(Arc::ptr_eq(app.background.as_ref().unwrap(), &latest));
+            assert!(Arc::ptr_eq(app.previous_background.as_ref().unwrap(), &first));
+            update_background(null_mut(), &mut app);
+            assert!(app.pending_background.is_none());
+
+            app.ui.now.artwork = "next".into();
+            update_background(null_mut(), &mut app);
+            let pending = app.pending_background.as_mut().unwrap();
+            pending.changed = start;
+            let next = bitmap(0xff90a0b0);
+            pending.texture = Some(next.clone());
+            let during_fade_out = settled + Duration::from_millis(20);
+            let progress = app.background_transition.progress(during_fade_out);
+            assert!(present_ready_background(&mut app, during_fade_out));
+            assert_eq!(app.background_transition.progress(during_fade_out), progress);
+            assert!(Arc::ptr_eq(app.previous_background.as_ref().unwrap(), &first));
+            assert!(Arc::ptr_eq(app.background.as_ref().unwrap(), &next));
+
+            app.ui.now.artwork = "final".into();
+            update_background(null_mut(), &mut app);
+            let pending = app.pending_background.as_mut().unwrap();
+            pending.changed = start;
+            pending.texture = Some(bitmap(0xff8090a0));
+            let during_fade_in = settled + Duration::from_millis(BACKGROUND_FADE_OUT_MS + 20);
+            assert!(!present_ready_background(&mut app, during_fade_in));
+            assert!(Arc::ptr_eq(app.background.as_ref().unwrap(), &next));
+            let end = during_fade_in + Duration::from_millis(BACKGROUND_FADE_IN_MS);
+            assert!(present_ready_background(&mut app, end));
+            for font in app.fonts {
+                DeleteObject(font);
+            }
+        }
     }
 
     #[test]
-    fn ready_backdrop_flows_through_both_phases_without_restarting_fade_out() {
+    fn ready_backdrop_flows_through_both_phases() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut transition = super::BackgroundTransition::FadeOut {
-            started: start,
-            ready_at: None,
-        };
-        transition.texture_ready(at(20));
+        let transition = BackgroundTransition::FadeOut { started: start };
         assert!((transition.progress(at(BACKGROUND_FADE_OUT_MS / 2)) - 0.25).abs() < 0.001);
         assert_eq!(transition.progress(at(BACKGROUND_FADE_OUT_MS)), 0.5);
         assert!(
@@ -21674,15 +21999,6 @@ mod behavior_tests {
             transition.progress(at(BACKGROUND_FADE_OUT_MS + BACKGROUND_FADE_IN_MS)),
             1.0
         );
-
-        // Delivery after fade-out, before a timer tick, starts at delivery time.
-        let mut delayed = super::BackgroundTransition::FadeOut {
-            started: start,
-            ready_at: None,
-        };
-        delayed.texture_ready(at(5000));
-        assert_eq!(delayed.progress(at(5000)), 0.5);
-        assert!((delayed.progress(at(5000 + BACKGROUND_FADE_IN_MS / 2)) - 0.75).abs() < 0.001);
     }
 
     #[test]
@@ -21739,7 +22055,6 @@ mod behavior_tests {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let fonts = make_fonts(scale);
                 let dc = GetDC(null_mut());
-                let previous = SelectObject(dc, fonts[10]);
                 for width in [588, 1200, 1500] {
                     for layout in [0, 1] {
                         let mut ui = Ui::default();
@@ -21747,7 +22062,7 @@ mod behavior_tests {
                         ui.dpi_scale = scale;
                         ui.now = crate::catalog::Entry {
                             id: "fixture".into(),
-                            title: "rodeo dr".into(),
+                            title: "Nondescript Love Song".into(),
                             subtitle: "Gunna".into(),
                             raw: serde_json::json!({"explicit":true}),
                             ..Default::default()
@@ -21757,25 +22072,22 @@ mod behavior_tests {
                         fit_text_links(null_mut(), &mut scene, &fonts, scale);
                         let title = scene.player_title.as_ref().unwrap();
                         let label = &scene.labels[title.label];
-                        let value = wide(&label.text);
-                        SelectObject(dc, fonts[10]);
-                        let mut extent: SIZE = zeroed();
-                        GetTextExtentPoint32W(
-                            dc,
-                            value.as_ptr(),
-                            (value.len() - 1) as i32,
-                            &mut extent,
-                        );
-                        let needed =
-                            ((extent.cx as f64 / scale).ceil() as i32).min(title.region.w - 22);
-                        assert!(label.rect.w >= needed);
+                        let needed = automatic_text_width(dc, fonts[10], &label.text);
+                        let pixel = |x: i32| (x as f64 * scale).round() as i32;
+                        let available =
+                            pixel(label.rect.x + label.rect.w) - pixel(label.rect.x);
+                        if title.region.w - 22 >= (needed as f64 / scale).ceil() as i32 {
+                            assert!(available >= needed);
+                        } else {
+                            assert_eq!(label.rect.w, title.region.w - 22);
+                        }
                         let badge = scene.labels[title.badge.unwrap()].rect;
                         assert!(label.rect.x + label.rect.w <= badge.x);
                         assert!(badge.x + badge.w <= title.region.x + title.region.w);
                     }
                 }
-                SelectObject(dc, previous);
                 ReleaseDC(null_mut(), dc);
+                CREDIT_WIDTHS.with(|cache| cache.borrow_mut().clear());
                 for font in fonts {
                     DeleteObject(font);
                 }
@@ -22692,7 +23004,7 @@ mod behavior_tests {
                 kind: kind.into(),
                 ..Default::default()
             };
-            let crate::catalog::Job::Api(name, args) = library_job(&item, true).unwrap() else {
+            let crate::catalog::Job::Api(name, args) = library_job(crate::catalog::Provider::Deezer, &item, true).unwrap() else {
                 panic!("Expected API request");
             };
             assert_eq!(name, expected);
@@ -22706,9 +23018,10 @@ mod behavior_tests {
             }
         }
         assert!(library_job(
+            crate::catalog::Provider::Deezer,
             &crate::catalog::Entry {
                 id: "42".into(),
-                kind: "artist".into(),
+                kind: "episode".into(),
                 ..Default::default()
             },
             true
@@ -22750,22 +23063,42 @@ mod behavior_tests {
                 .map(|i| GetMenuItemID(menu, i))
                 .collect();
             assert_eq!(actions, vec![18, 17, 3, 7, 9]);
+            assert_eq!(GetMenuState(menu, 7, MF_BYCOMMAND) & MF_GRAYED, 0);
             DestroyMenu(menu);
             app.ui.liked_ids.insert(artist.library_key());
-            let menu = artist_popup_menu(&app, &artist);
-            let mut label = [0u16; 100];
-            let length = GetMenuStringW(
-                menu,
-                7,
-                label.as_mut_ptr(),
-                label.len() as i32,
-                MF_BYCOMMAND,
-            );
-            assert_eq!(
-                String::from_utf16_lossy(&label[..length as usize]),
-                app.ui.t("Remove from favorites")
-            );
-            DestroyMenu(menu);
+            for (provider, followed_label) in [
+                (crate::catalog::Provider::Deezer, "Stop being a fan"),
+                (crate::catalog::Provider::Spotify, "Unfollow"),
+                (crate::catalog::Provider::YouTube, "Unsubscribe"),
+            ] {
+                app.ui.provider = provider;
+                app.ui.view = View::Artist;
+                app.ui.page = Some(Arc::new(crate::catalog::Page {
+                    entity: Some(artist.clone()),
+                    ..Default::default()
+                }));
+                app.scene = ui::build(&app.ui, (1200, 800), true, false, "", false, 50);
+                let artwork = app.rect(app.scene.artist_header_artwork.unwrap());
+                let point = POINT { x: artwork.left + 5, y: artwork.top + 5 };
+                assert_eq!(context_item_at(&app, point, 1200, 800).unwrap().id, artist.id);
+                assert!(app.scene.buttons.iter().any(|button| {
+                    matches!(button.action, Action::Favorite) && button.text == followed_label
+                }));
+                let menu = artist_popup_menu(&app, &artist);
+                let mut label = [0u16; 100];
+                let length = GetMenuStringW(
+                    menu, 7, label.as_mut_ptr(), label.len() as i32, MF_BYCOMMAND,
+                );
+                assert_eq!(
+                    String::from_utf16_lossy(&label[..length as usize]),
+                    app.ui.t(followed_label)
+                );
+                DestroyMenu(menu);
+            }
+            for font in app.fonts {
+                DeleteObject(font);
+            }
+            DeleteObject(app.brush);
         }
     }
 
@@ -23189,7 +23522,7 @@ mod behavior_tests {
                 queue_notice_point: None,
                 background: None,
                 background_source: String::new(),
-                background_requested: false,
+                pending_background: None,
                 backdrop_worker: crate::appearance::Worker::start(),
                 previous_background: None,
                 background_transition: BackgroundTransition::Complete,
@@ -23472,7 +23805,7 @@ mod behavior_tests {
                         "release outside must cancel the click"
                     );
                     SendMessageW(hwnd, WM_MOUSEMOVE, 0, point);
-                    assert_eq!(app.canvas_hover, Some(index));
+                    assert_eq!(app.canvas_hover, pointer_input_active(hwnd).then_some(index));
                     SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point);
                     assert_eq!(
                         app.canvas_pressed.as_ref().map(|value| value.0),
@@ -24244,7 +24577,6 @@ mod behavior_tests {
                     .insert("background:fixture-cover".into(), cover.clone());
                 app.background = Some(Arc::new(crate::appearance::prepare(&cover, 20)));
                 app.background_source = "background:fixture-cover:20".into();
-                app.background_requested = true;
                 app.background_transition = BackgroundTransition::Complete;
                 app.snapshot.now = app.ui.now.clone();
                 app.snapshot.connected = true;
@@ -24403,12 +24735,13 @@ mod behavior_tests {
                 );
                 SendMessageW(volume, WM_LBUTTONUP, 0, point(13, volume_bounds.bottom - 5));
                 assert_eq!(app.volume, 0);
+                let wheel_volume = if pointer_input_active(hwnd) { 2 } else { 0 };
                 SendMessageW(volume, WM_MOUSEWHEEL, (120usize) << 16, 0);
-                assert_eq!(app.volume, 2);
+                assert_eq!(app.volume, wheel_volume);
                 SendMessageW(volume, WM_KEYDOWN, VK_UP as usize, 0);
-                assert_eq!(app.volume, 4);
+                assert_eq!(app.volume, wheel_volume + 2);
                 SendMessageW(volume, WM_KEYDOWN, VK_RIGHT as usize, 0);
-                assert_eq!(app.volume, 6);
+                assert_eq!(app.volume, wheel_volume + 4);
                 DestroyWindow(hwnd);
                 UnregisterClassW(class.as_ptr(), instance);
                 return;

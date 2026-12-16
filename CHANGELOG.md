@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- Restore the last track and playback position across app restarts.
+- Add a Your Artists library page and update it after follow and unfollow actions.
+- Refine local shortcuts, collection menus and artwork-based background transitions.
+- Update Azerbaijani and Turkish translations.
+
 ## 0.1.8
 
 - Reduce repeated text geometry and GPU mask generation while scrolling large libraries.

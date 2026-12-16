@@ -185,7 +185,7 @@ pub fn provider_remove(name: &str) -> Result<(), String> {
 }
 
 // Replace protected credentials only after the complete new file reaches disk.
-fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::{
         io::Write,
         sync::atomic::{AtomicU64, Ordering},
@@ -200,14 +200,14 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         .create_new(true)
         .write(true)
         .open(&temporary)
-        .map_err(|_| "Could not stage protected credentials")?;
+        .map_err(|e| format!("Could not stage data file: {e}"))?;
     let result = (|| {
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|_| "Could not write protected credentials")?;
+            .map_err(|e| format!("Could not write data file: {e}"))?;
         drop(file);
         std::fs::rename(&temporary, path)
-            .map_err(|_| "Could not replace protected credentials".to_owned())
+            .map_err(|e| format!("Could not replace data file: {e}"))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

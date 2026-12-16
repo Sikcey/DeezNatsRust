@@ -1,6 +1,10 @@
 //! Engine operations run on a bounded worker queue, away from the window thread.
 use crate::engine::Engine as Deezer;
 
+#[path = "resume.rs"]
+mod resume;
+pub(crate) use resume::{DEEZER_FLOW, RESUME_POSITION};
+
 mod autoplay {
     //! Prepare a station early and expose its batch when the source queue reaches its end.
     use super::{sync_queue, Snapshot};
@@ -293,6 +297,9 @@ mod autoplay {
                 if let Some(style) = seed.raw.get(crate::style_mix::MARKER) {
                     item.raw[crate::style_mix::MARKER] = style.clone();
                 }
+                if let Some(flow) = seed.raw.get(super::resume::DEEZER_FLOW) {
+                    item.raw[super::resume::DEEZER_FLOW] = flow.clone();
+                }
             }
         }
 
@@ -356,6 +363,17 @@ mod autoplay {
                     };
                     let _ = tx.send(tracks);
                     return;
+                }
+                if let Some(flow) = seed.raw[super::resume::DEEZER_FLOW].as_str() {
+                    let result = if flow.is_empty() || flow == "default" {
+                        engine.invoke("DZFlowJSON", &[]).map(|v| crate::catalog::entries(&v, "track"))
+                    } else {
+                        fetch("DZFlowForConfigJSON", flow)
+                    };
+                    if result.as_ref().is_ok_and(|items| items.iter().any(|e| !excluded.contains(&e.id))) {
+                        let _ = tx.send(result);
+                        return;
+                    }
                 }
                 let mut tracks = fetch("DZTrackMixJSON", &seed.id);
                 if !seed.artist_id.is_empty()
@@ -1379,7 +1397,10 @@ fn selection_epoch_travels_with_the_enqueued_request() {
     let (commands, received) = mpsc::sync_channel(4);
     let (_, updates) = mpsc::sync_channel(1);
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
-    let worker = Worker { commands, updates, selection_epoch: epoch.clone() };
+    let worker = Worker {
+        commands, updates, selection_epoch: epoch.clone(),
+        shutting_down: Arc::default(), resume: Arc::default(),
+    };
     assert!(worker.submit(Command::Play("first".into())).is_ok());
     assert!(worker.submit(Command::Play("second".into())).is_ok());
     assert_eq!(epoch.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -1508,6 +1529,8 @@ mod queue_priority_tests {
 
 pub struct Worker {
     selection_epoch: Arc<std::sync::atomic::AtomicU64>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    resume: Arc<std::sync::Mutex<resume::Resume>>,
     pub commands: mpsc::SyncSender<Command>,
     pub updates: mpsc::Receiver<Snapshot>,
 }
@@ -1544,7 +1567,7 @@ fn adopt_queue(snapshot: &mut Snapshot, value: &serde_json::Value) -> Result<i64
             if let Some(fallback) = old.raw.get(QUEUE_FALLBACK) {
                 entry.raw[QUEUE_FALLBACK] = fallback.clone();
             }
-            for key in [QUEUE_MANUAL,QUEUE_RADIO,"queue_context_name"] { if let Some(value)=old.raw.get(key) {entry.raw[key]=value.clone();} }
+            for key in [QUEUE_MANUAL,QUEUE_RADIO,"queue_context_name",resume::DEEZER_FLOW] { if let Some(value)=old.raw.get(key) {entry.raw[key]=value.clone();} }
 
             if let Some(selection) = old.raw.get(crate::style_mix::MARKER) {
                 entry.raw[crate::style_mix::MARKER] = selection.clone();
@@ -2011,6 +2034,12 @@ mod output_tests {
     }
 }
 impl Worker {
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        self.resume.lock().unwrap().close();
+        let _ = self.submit(Command::Quit);
+    }
+
     pub fn submit(&self, command: Command) -> Result<(), mpsc::TrySendError<Command>> {
         if matches!(&command, Command::Play(_) | Command::PlayEntry(..) | Command::PlayQueueIndex(_) | Command::SwitchProvider(_) | Command::Stop | Command::Logout | Command::Quit) {
             let epoch = self.selection_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -2023,6 +2052,10 @@ impl Worker {
         let live_selection = selection_epoch.clone();
         let (commands, rx) = mpsc::sync_channel(32);
         let (tx, updates) = mpsc::sync_channel(1);
+        let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = shutting_down.clone();
+        let resume = Arc::new(std::sync::Mutex::new(resume::Resume::default()));
+        let checkpoint = resume.clone();
         std::thread::spawn(move || {
             let discord = discord::Worker::start();
             let mut output = DefaultOutput::new();
@@ -2030,6 +2063,7 @@ impl Worker {
             let mut spotify: Option<crate::spotify::service::Service> = None;
             let mut spotify_queue = crate::spotify::playback::Queue::default();
             let mut spotify_remote = crate::spotify::remote::Worker::new();
+            const SPOTIFY_PLAY_TIMEOUT: Duration = Duration::from_secs(15);
             let mut spotify_pending: Option<(Command, std::time::Instant)> = None;
             let mut spotify_activation = std::time::Instant::now() - Duration::from_secs(2);
             let (account_tx, account_rx) =
@@ -2095,6 +2129,14 @@ impl Worker {
                     Command::Selection(epoch, command) => { command_epoch = epoch; *command },
                     command => command,
                 });
+                if stop.load(std::sync::atomic::Ordering::Acquire)
+                    || matches!(&command, Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected))
+                {
+                    checkpoint.lock().unwrap().close();
+                    youtube.stop();
+                    spotify_remote.enable(false, account_epoch);
+                    break;
+                }
                 if let Ok(cmd) = &command { crate::spotify_diagnostics::record("player.command.received", cmd.log_name()); }
                 spotify_queue.bind_generation(live_selection.clone(), command_epoch);
                 while let Ok((epoch, result)) = account_rx.try_recv() {
@@ -2174,11 +2216,10 @@ impl Worker {
                         }
                     }
                 }
+                if !matches!(command, Ok(Command::SwitchProvider(_))) {
+                    command = checkpoint.lock().unwrap().command(command, &snapshot, command_epoch);
+                }
                 if snapshot.provider == crate::catalog::Provider::YouTube {
-                    if matches!(&command, Ok(Command::Quit)) {
-                        youtube.stop();
-                        break;
-                    }
                     if let Ok(cmd) = &command {
                         if let Command::Discord(value) = cmd {
                             match discord.configure(value) {
@@ -2191,7 +2232,7 @@ impl Worker {
                     }
                     youtube.poll(&mut snapshot);
                     discord.update(&snapshot);
-                    let _ = tx.try_send(snapshot.clone());
+                    checkpoint.lock().unwrap().publish(&snapshot, &tx);
                     continue;
                 }
                 if snapshot.provider == crate::catalog::Provider::Spotify {
@@ -2201,27 +2242,21 @@ impl Worker {
                             Err(error) => snapshot.message = error,
                         }
                         discord.update(&snapshot);
-                        let _ = tx.try_send(snapshot.clone());
+                        checkpoint.lock().unwrap().publish(&snapshot, &tx);
                         continue;
                     }
                     if let Some(status) = discord.status() {
                         snapshot.discord_status = status;
                     }
-                    if matches!(
-                        &command,
-                        Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected)
-                    ) {
-                        spotify_remote.enable(false, account_epoch);
-                        break;
-                    }
                     let handle = spotify.as_ref().map(|service| service.handle());
+                    let soloist = handle.as_ref().and_then(|handle| handle.snapshot());
                     let local_active = handle.as_ref().is_some_and(|handle| {
                         !matches!(
                             handle.status().phase,
                             crate::spotify::service::Phase::Failed
                                 | crate::spotify::service::Phase::Stopped
-                        ) && handle
-                            .snapshot()
+                        ) && soloist
+                            .as_ref()
                             .is_some_and(|state| state.connected && state.logged_in)
                     });
                     if matches!(&command, Ok(Command::PlayEntry(..) | Command::Play(_) | Command::PlayQueueIndex(_) | Command::SetPlaying(true) | Command::Toggle)) {
@@ -2281,38 +2316,22 @@ impl Worker {
                             }
                             if matches!(
                                 status.phase,
-                                crate::spotify::service::Phase::Pairing
-                                    | crate::spotify::service::Phase::Failed
+                                crate::spotify::service::Phase::Failed
                                     | crate::spotify::service::Phase::Stopped
                             ) {
                                 spotify_pending = None;
                             } else if spotify_pending.as_ref().is_some_and(|(_, started)| {
-                                started.elapsed() >= Duration::from_secs(15)
+                                started.elapsed() >= SPOTIFY_PLAY_TIMEOUT
                             }) {
                                 spotify_pending = None;
                                 snapshot.message = "Soloist did not become the active device; select DeezNats in Spotify and retry".into();
-                            } else if spotify_pending.is_some()
-                                && handle
-                                    .snapshot()
-                                    .is_some_and(|s| s.connected && s.logged_in)
-                                && spotify_activation.elapsed() >= Duration::from_secs(2)
-                            {
-                                spotify_activation = std::time::Instant::now();
-                                if let Err(error) =
-                                    handle.control(&crate::spotify::soloist::Control::Activate)
-                                {
-                                    spotify_pending = None;
-                                    snapshot.message = error;
-                                }
                             }
                         } else {
                             spotify_pending = None;
                             snapshot.message = "Set up and pair Soloist for local playback. Remote devices are used only after you select one.".into();
                         }
                     } else if !explicit_remote
-                        && handle
-                            .as_ref()
-                            .is_some_and(|h| h.snapshot().is_some_and(|s| !s.is_active))
+                        && soloist.as_ref().is_some_and(|state| !state.is_active)
                         && !matches!(&command, Ok(Command::Stop | Command::SetPlaying(false)))
                         && (spotify_pending.is_some()
                             || matches!(
@@ -2336,7 +2355,7 @@ impl Worker {
                             spotify_pending = Some((cmd.clone(), std::time::Instant::now()));
                         }
                         if spotify_pending.as_ref().is_some_and(|(_, started)| {
-                            started.elapsed() >= Duration::from_secs(15)
+                            started.elapsed() >= SPOTIFY_PLAY_TIMEOUT
                         }) {
                             spotify_pending = None;
                             snapshot.message = "Soloist did not become active. Check your Spotify connection and retry.".into();
@@ -2368,8 +2387,10 @@ impl Worker {
                             &handle,
                             &mut spotify_queue,
                         );
-                        if let Some((pending, _)) = spotify_pending.take() {
-                            if let Err(error) = crate::spotify::playback::dispatch(
+                        if let Some((pending, started)) = spotify_pending.take() {
+                            if started.elapsed() >= SPOTIFY_PLAY_TIMEOUT {
+                                snapshot.message = "Soloist did not become active. Check your Spotify connection and retry.".into();
+                            } else if let Err(error) = crate::spotify::playback::dispatch(
                                 &pending,
                                 &handle,
                                 &mut snapshot,
@@ -2410,7 +2431,7 @@ impl Worker {
                         }
                     }
                     discord.update(&snapshot);
-                    let _ = tx.try_send(snapshot.clone());
+                    checkpoint.lock().unwrap().publish(&snapshot, &tx);
                     continue;
                 }
                 // Stale UI/remote requests cannot feed Spotify identities into the native ABI.
@@ -2442,12 +2463,6 @@ impl Worker {
                             continue;
                         }
                     }
-                }
-                if matches!(
-                    &command,
-                    Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected)
-                ) {
-                    break;
                 }
                 let queue_insert_next = matches!(&command, Ok(Command::QueueInsertNext(_)));
                 let allow_autoplay = matches!(
@@ -3019,7 +3034,7 @@ impl Worker {
                             }
                         }
                         if let Some(source) = snapshot.queue.get(snapshot.queue_index).filter(|entry| entry.id == snapshot.now.id) {
-                        for key in ["queue_context_name", QUEUE_RADIO, QUEUE_MANUAL] {
+                        for key in ["queue_context_name", QUEUE_RADIO, QUEUE_MANUAL, resume::DEEZER_FLOW, crate::style_mix::MARKER] {
                             if let Some(value) = source.raw.get(key) { snapshot.now.raw[key] = value.clone(); }
                         }
                     }
@@ -3043,6 +3058,19 @@ impl Worker {
                             Some("one") => 2,
                             _ => 0,
                         };
+                        let resume_position = checkpoint.lock().unwrap().take_deezer_seek(
+                            &snapshot,
+                            live_selection.load(std::sync::atomic::Ordering::SeqCst),
+                        );
+                        if let Some(position) = resume_position {
+                            let position = if snapshot.duration > 0 {
+                                position.min(snapshot.duration)
+                            } else {
+                                position
+                            };
+                            unsafe { (dz.seek)(position as i64) };
+                            snapshot.position = position;
+                        }
                         autoplay.poll(dz, &mut snapshot, &mut queue_version, allow_autoplay);
                     }
                 }
@@ -3065,7 +3093,7 @@ impl Worker {
                 if let Some(status) = discord.status() {
                     snapshot.discord_status = status;
                 }
-                let _ = tx.try_send(snapshot.clone());
+                checkpoint.lock().unwrap().publish(&snapshot, &tx);
             }
 
             if let Some(dz) = &engine {
@@ -3074,7 +3102,7 @@ impl Worker {
                 }
             }
         });
-        Self { selection_epoch, commands, updates }
+        Self { selection_epoch, shutting_down, resume, commands, updates }
     }
 }
 #[cfg(test)]

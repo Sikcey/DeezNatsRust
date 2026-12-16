@@ -476,3 +476,117 @@ mod tests {
         }
     }
 }
+
+
+struct ArtistSession {
+    cookie: String,
+    token: String,
+    user: serde_json::Value,
+}
+
+impl ArtistSession {
+    fn open() -> Result<Self, String> {
+        let arl = crate::session::saved()?;
+        if !valid_deezer_cookie("arl", ".deezer.com", true, &arl) {
+            return Err("Connect to Deezer first".into());
+        }
+        let mut session = Self {
+            cookie: format!("arl={arl}"),
+            token: String::new(),
+            user: serde_json::Value::Null,
+        };
+        let ping = session.call("GET", "deezer.ping", serde_json::Value::Null)?;
+        if let Some(sid) = ping["SESSION"].as_str().filter(|sid| {
+            !sid.is_empty() && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) {
+            session.cookie.push_str(&format!("; sid={sid}"));
+        }
+        let data = session.call("POST", "deezer.getUserData", serde_json::json!({}))?;
+        session.token = data["checkForm"].as_str().filter(|token| !token.is_empty())
+            .ok_or("Deezer session expired")?.into();
+        session.user = data["USER"]["USER_ID"].clone();
+        Ok(session)
+    }
+
+    fn call(&self, method: &str, operation: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut url = url::Url::parse("https://www.deezer.com/ajax/gw-light.php").unwrap();
+        url.query_pairs_mut()
+            .append_pair("method", operation)
+            .append_pair("input", "3")
+            .append_pair("api_version", "1.0")
+            .append_pair("api_token", &self.token);
+        let body = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+        let bytes = crate::lyrics::http::request(method, url.as_str(),
+            &[("Cookie", &self.cookie), ("Content-Type", "application/json")], &body)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid Deezer artist library response")?;
+        let error = &value["error"];
+        if !(error.is_null() || error.as_object().is_some_and(|value| value.is_empty())
+            || error.as_array().is_some_and(|value| value.is_empty()))
+            || value.get("results").is_none_or(|result| result.is_null() || result == false)
+        {
+            return Err("Deezer rejected the artist library request".into());
+        }
+        Ok(value["results"].clone())
+    }
+}
+
+pub(crate) fn saved_artists() -> Result<serde_json::Value, String> {
+    const PAGE_SIZE: usize = 100;
+    let session = ArtistSession::open()?;
+    let mut artists = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in (0..).step_by(PAGE_SIZE) {
+        let result = session.call("POST", "deezer.pageProfile", serde_json::json!({
+            "user_id": session.user, "tab": "artists", "index": index, "nb": PAGE_SIZE
+        }))?;
+        let page = result["TAB"]["artists"]["data"].as_array().map_or(&[][..], Vec::as_slice);
+        let previous_count = artists.len();
+        for artist in page {
+            let id = crate::catalog::string(artist, &["ART_ID", "id"]);
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let picture = crate::catalog::string(artist, &["ART_PICTURE", "picture"]);
+            let artwork = if picture.len() == 32 && picture.bytes().all(|b| b.is_ascii_hexdigit()) {
+                format!("https://cdn-images.dzcdn.net/images/artist/{picture}/300x300-000000-80-0-0.jpg")
+            } else {
+                crate::catalog::string(artist, &["picture_big", "picture_medium", "picture"])
+            };
+            artists.push(serde_json::json!({
+                "id": id,
+                "name": crate::catalog::string(artist, &["ART_NAME", "name"]),
+                "artworkUrl": artwork,
+                "kind": "artist",
+            }));
+        }
+        if page.len() < PAGE_SIZE {
+            break;
+        }
+        if artists.len() == previous_count {
+            return Err("Deezer repeated a saved artists page".into());
+        }
+    }
+    Ok(serde_json::json!(artists))
+}
+
+pub(crate) fn set_artist_follow(
+    engine: &crate::engine::Engine,
+    args: &[serde_json::Value],
+) -> Result<serde_json::Value, String> {
+    let id = args.first().and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("Invalid Deezer artist ID")?;
+    let add = args.get(1).and_then(serde_json::Value::as_bool).ok_or("Missing artist fan action")?;
+    let operation = if add { "artist.addFavorite" } else { "artist.deleteFavorite" };
+    let session = ArtistSession::open()?;
+    let account = engine.invoke("DZUserID", &[])?;
+    let user_id = |value: &serde_json::Value| {
+        value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|id| id.to_string()))
+    };
+    if user_id(&session.user).is_none() || user_id(&session.user) != user_id(&account) {
+        return Err("Deezer artist library account changed. Connect again.".into());
+    }
+    session.call("POST", operation, serde_json::json!({"ART_ID": id}))?;
+    Ok(serde_json::json!(true))
+}

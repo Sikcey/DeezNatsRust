@@ -4,6 +4,8 @@ In **Settings > Appearance**, use **Export theme** to save the current appearanc
 or **Import theme** to apply a saved theme immediately. Imported settings persist
 across restarts. Existing palette, color and backdrop controls remain editable.
 
+## Create a theme
+
 Try [Midnight](themes/Midnight.deeznats-theme.json), or export your own appearance
 and edit its JSON. `format` must be `deeznats-theme`, and `version` must be `1`.
 Both dark and light color maps are supported. Colors use `#RRGGBB`.

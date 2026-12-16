@@ -1,9 +1,7 @@
 # Genre photography
 
-Curated Pexels photographs, downloaded as 960 x 640 (3:2) crops for the 100px genre cards.
-Related genres and subgenres intentionally share a photograph.
-
-Source and license: [Pexels License](https://www.pexels.com/license/).
+Genre cards use 960 × 640 crops of photographs from Pexels. Related genres and
+subgenres share photographs. [Pexels License](https://www.pexels.com/license/)
 
 | Asset | Photograph | Source |
 | --- | --- | --- |

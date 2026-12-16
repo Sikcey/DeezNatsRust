@@ -1,5 +1,10 @@
 # Connect audio streaming
 
+Connect streams audio from the desktop player to a browser. Catalog browsing and
+playback controls depend on the active provider.
+
+## Audio formats and bandwidth
+
 Browser listening requests `/api/stream?format=mp3&buffer_ms=1200` (the requested
 startup buffer varies by device and recovery state). The host encodes its
 44.1 kHz stereo PCM to 192 kbps constant-bitrate, joint-stereo MP3 using LAME.
@@ -18,6 +23,8 @@ little-endian WAV for existing clients. `format=mp3` returns `audio/mpeg` withou
 a WAV header. Both responses are live, non-seekable, close-delimited streams.
 The browser's existing seek recovery opens a fresh connection and encoder.
 
+## Browser state and playback
+
 Browser state polls use `/api/state?queue=0` to avoid resending the whole queue
 every 500 ms. `/api/queue` is fetched independently when `queue_revision` changes;
 queue downloads do not delay playback labels. The default `/api/state` response
@@ -31,14 +38,18 @@ browsers cannot seek within a live MP3 stream; those still reset on track change
 
 Compression lowers network bandwidth; it cannot repair missing source PCM.
 
+## Provider behavior
+
 YouTube uses an in-process decoder tap, normalized to the same wire format before
 host volume and host-only EQ. Its visualizer has an independent analysis worker
 and does not require an enabled Connect server. The render callback never waits
 for listeners: a bounded 200 ms tap backlog drops oldest packets if the pump
 stalls, and analysis is best effort. Provider changes invalidate old source
 packets and disconnect listeners; seek and source replacement clear tap backlog.
-YouTube remote catalog and controls remain unavailable. Routing tests use
-synthetic decoded samples; they do not establish live account/browser playback.
+YouTube Connect supports search, discovery, catalog browsing, playback controls
+and queue editing. See [YouTube Music](YOUTUBE-MUSIC.md#catalog-and-listening) for
+the full feature list. Routing tests use synthetic decoded samples. Live
+account and browser playback require interactive testing.
 The tap follows decoder consumption by the local renderer, so playback still
 requires a working local output endpoint; this is not a separate headless player.
 

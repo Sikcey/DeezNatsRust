@@ -1,6 +1,8 @@
 # Flow mood-to-genre sources
 
-Checked 2026-11-13. Last.fm mood discovery is now integrated for Spotify and YouTube.
+Spotify and YouTube Music use Last.fm for mood discovery and the bundled Every
+Noise index for genre selection. This document records the source evaluation
+as of 2026-11-13 and explains how those sources are used.
 
 ## Current behavior
 

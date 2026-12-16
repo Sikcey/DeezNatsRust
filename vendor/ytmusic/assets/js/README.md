@@ -1,5 +1,7 @@
 # Vendored JavaScript
 
+The table lists the source and license for each bundled JavaScript file.
+
 | file         | origin                                            | licence   |
 | ------------ | ------------------------------------------------- | --------- |
 | `solver.js`  | [yt-dlp/ejs](https://github.com/yt-dlp/ejs)       | Unlicense |

@@ -1,5 +1,7 @@
 # YouTube Music
 
+## Sign in
+
 Select **YouTube Music** in onboarding or **Settings > Accounts**. Switching
 providers stops the previous player's audio and clears the visible queue and
 provider-specific catalog state. Sign in to YouTube Music to browse and play.

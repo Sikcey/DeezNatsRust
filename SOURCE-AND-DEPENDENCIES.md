@@ -1,7 +1,7 @@
 # Source and dependencies
 
-DeezNats Rust and DeezNats Connect are distributed under AGPL-3.0. See LICENSE
-and NOTICE.md for the application license and third-party notices.
+DeezNats Rust and DeezNats Connect are distributed under AGPL-3.0. See the
+[application license](LICENSE) and [third-party notices](NOTICE.md).
 
 The application source, build instructions, and pinned Rust dependencies are
 available in the project repository below. The bundled engine is based on the

@@ -1,7 +1,9 @@
 # Deezer playback recovery
 
-The native engine patch in `patches/deezer-playback-recovery.patch` addresses two
-failure modes that can leave a track stuttering or stationary until a skip:
+The native engine patch in `patches/deezer-playback-recovery.patch` recovers from two
+failures that can leave a track stuttering or stalled until the listener skips.
+
+## Recovery behavior
 
 - After a PCM underrun, hold incoming audio until one second is buffered, or
   decoder EOF arrives. Resume the same source with an anti-click fade. Silence

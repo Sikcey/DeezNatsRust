@@ -1,9 +1,15 @@
 # Contributing
 
-Build from source using [docs/BUILDING.md](docs/BUILDING.md). Keep changes focused
-and run `cargo test --locked --workspace`. Check Rust formatting with
-`cargo fmt --all -- --check` and lint with
-`cargo clippy --locked --workspace --all-targets -- -D warnings`.
+Follow the [build guide](docs/BUILDING.md) and keep pull requests focused.
+
+## Before opening a pull request
+
+```powershell
+cargo test --locked --workspace
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
 Engine changes also require rebuilding the DLL and running the engine tests.
 Installer changes require a fresh setup build.
 

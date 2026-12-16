@@ -1,4 +1,6 @@
-# Windows diagnostics build
+# Windows rendering and diagnostics
+
+## GPU rendering
 
 Deezer and Spotify content uses Direct3D-backed Direct2D rasterization with
 premultiplied DirectComposition presentation, including Acrylic windows.

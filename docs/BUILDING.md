@@ -4,6 +4,9 @@ Run commands from the repository root on Windows x64. Install Rust stable with
 the MSVC target, Visual Studio C++ Build Tools and the Windows SDK. Cargo restores
 dependencies from `Cargo.toml`; `Cargo.lock` is committed for reproducible builds.
 
+See [Spotify setup](SPOTIFY.md) and [YouTube Music setup](YOUTUBE-MUSIC.md) for
+account and playback configuration after launching the app.
+
 ## Application
 
 ```powershell

@@ -1,8 +1,12 @@
 # Architecture
 
-DeezNats Rust has a native Win32 interface and a Go audio engine exposed through a C ABI.
+DeezNats Rust uses a native Win32 interface. Deezer playback runs through an
+external Go engine exposed over a C ABI. See [Windows diagnostics](PROFILING.md)
+for details on rendering, caches and profiling.
 
-- `crates/app`: Windows application, navigation, buffered GDI+ rendering, themes,
+## Workspace
+
+- `crates/app`: Windows application, navigation, native rendering, themes,
   catalog, lyrics, downloads, session storage, Discord presence and Connect hosting.
 - `crates/core`: shared playback and queue rules.
 - `crates/app/src/runtime/engine.rs` (`api` module): typed bindings to `libdeezercore.dll`.

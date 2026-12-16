@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.1.8
+
 - Reduce repeated text geometry and GPU mask generation while scrolling large libraries.
 - Correct manual track selection, repeat-one and YouTube Previous/Stop behavior.
 - Preserve offline download records and recovery jobs, verify libraries in the background, and retain failure summaries.

@@ -1,6 +1,6 @@
 # Third-party notices
 
-DeezNats Rust is an unofficial Deezer client, not affiliated with or endorsed by Deezer.
+DeezNats Rust is an independent music client for Deezer, Spotify and YouTube Music.
 Service names, content and artwork remain the property of their respective owners.
 
 ## DeezNats and OpenDeezer

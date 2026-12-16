@@ -1,5 +1,15 @@
 # Spotify provider
 
+## Quick start
+
+1. Open **Settings > Providers** and choose **Set up Spotify**.
+2. Sign in and let DeezNats finish installing and configuring Soloist.
+3. Select **DeezNats** in Spotify's device picker to pair it once.
+
+See [Setup from the app](#setup-from-the-app) for manual recovery options.
+
+## Overview
+
 The Spotify provider shares the native pages, rows, artwork/page disk cache,
 lyrics and player controls with Deezer. Spotify Home, discovery, library,
 recent history and entity pages use the authenticated Web Player session;

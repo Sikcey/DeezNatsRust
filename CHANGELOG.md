@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- Fix keyboard focus and text rendering in the Explore search field.
+- Reset the Explore filter when submitting a search so results remain visible.
+
 ## 0.1.9
 
 - Restore the last track and playback position across app restarts.

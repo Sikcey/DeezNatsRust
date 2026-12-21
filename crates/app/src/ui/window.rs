@@ -1020,6 +1020,14 @@ mod canvas_input {
             drop(Box::from_raw(p));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        if msg == WM_MOUSEACTIVATE
+            && lp as u16 as u32 == HTCLIENT
+            && matches!((lp as u32) >> 16, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        {
+            // The root eats activation clicks on the canvas. An input needs
+            // the press so it can take keyboard focus.
+            return MA_ACTIVATE as isize;
+        }
         if msg == WM_CONTEXTMENU {
             SetFocus(hwnd);
             context_menu(hwnd, lp);
@@ -1532,6 +1540,11 @@ mod canvas_input {
                     GetClassNameW(control, class.as_mut_ptr(), 64);
                     assert_eq!(text_at(class.as_ptr()), "DeezNatsCanvasInput");
                     assert!(GetWindow(control, GW_CHILD).is_null());
+                    let click = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
+                    assert_eq!(
+                        SendMessageW(control, WM_MOUSEACTIVATE, parent as usize, click),
+                        MA_ACTIVATE as isize
+                    );
                     assert_eq!(
                         SendMessageW(control, WM_GETDLGCODE, 0, 0) as u32 & DLGC_WANTALLKEYS,
                         0
@@ -12620,8 +12633,9 @@ unsafe fn activate(hwnd: HWND, app: &mut App, action: Action) {
             submit_playlist(app, mutation);
         }
         Action::Search => {
-            let query = read(app.edits[&SEARCH]);
+            let query = read(app.edits[&SEARCH]).trim().to_owned();
             navigate(app, View::Explore, None, query);
+            app.ui.filter = 0;
             app.notice = format!("Searching {}...", app.ui.provider.label());
             load_page(app);
         }
@@ -13184,9 +13198,8 @@ unsafe fn paint(hwnd: HWND, app: &App) {
         return;
     }
     let saved = SaveDC(dc);
-    // Leave active text editors to Windows so repainting the player cannot erase
-    // the caret, IME composition, text selection, or partially typed queries.
-    for id in [SEARCH, SESSION, TRACK, NAME, DESCRIPTION] {
+    // Native edits paint themselves. Custom inputs need the parent paint region.
+    for id in [SESSION, TRACK] {
         if let Some(control) = app.edits.get(&id) {
             if IsWindowVisible(*control) != 0 {
                 let mut rect: RECT = zeroed();
